@@ -30,6 +30,8 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 reqwest = { workspace = true, features = ["json"] }
 ta = "0.5.0"
+fin-primitives = { version = "4.0.1", default-features = false, features = ["indicators"] }
+rust_decimal = "1.42"
 chrono = { version = "0.4.38", features = ["serde"] }
 log = { version = "0.4.22", features = ["std"] }
 prost-types = "0.14.3"
