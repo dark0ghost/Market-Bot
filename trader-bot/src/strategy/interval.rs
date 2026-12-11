@@ -1,6 +1,6 @@
 use anyhow::Result;
 use async_trait::async_trait;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crate::core::*;
@@ -16,7 +16,9 @@ use crate::strategy::trading_calendar::TradingCalendar;
 ///   emitted, and the first tick after the session opens fires immediately.
 pub struct IntervalStrategy {
     cfg: IntervalConfig,
-    calendar: TradingCalendar,
+    /// Market-hours gate; production uses the MOEX [`TradingCalendar`],
+    /// tests inject a stub so the schedule does not depend on wall time.
+    market_open: Arc<dyn Fn() -> bool + Send + Sync>,
     /// Monotonic schedule state: last execution instant and whether an
     /// execution became due while the market was closed. `Mutex` because
     /// `analyze` takes `&self`; the lock is held for a few statements only.
@@ -69,12 +71,25 @@ impl IntervalStrategy {
     pub fn with_config(cfg: IntervalConfig) -> Self {
         IntervalStrategy {
             cfg,
-            calendar: TradingCalendar::default(),
+            market_open: Arc::new(|| TradingCalendar::default().is_open_now()),
             schedule: Mutex::new(ScheduleState {
                 last_execution: None,
                 deferred: false,
             }),
         }
+    }
+
+    /// Test helper: replace the config while keeping an injected gate.
+    pub fn with_config_gate(mut self, cfg: IntervalConfig) -> Self {
+        self.cfg = cfg;
+        self
+    }
+
+    /// Override the market-hours gate (tests inject a stub so the deferral
+    /// path is deterministic).
+    pub fn with_market_gate(mut self, gate: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
+        self.market_open = gate;
+        self
     }
 
     /// Whether an execution is due: the first call always fires (the schedule
@@ -122,7 +137,7 @@ impl Strategy for IntervalStrategy {
 
             // Market closed → defer: the due execution happens at the next
             // open, it is not skipped and not re-scheduled by the interval.
-            if !self.calendar.is_open_now() {
+            if !(self.market_open)() {
                 if Self::due(&state, interval) {
                     state.deferred = true;
                     log::debug!(
@@ -212,6 +227,11 @@ mod tests {
         }
     }
 
+    fn strategy_always_open(secs: u64) -> IntervalStrategy {
+        let open: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(|| true);
+        IntervalStrategy::with_config(cfg_interval(secs)).with_market_gate(open)
+    }
+
     #[test]
     fn test_validate() {
         assert!(
@@ -246,7 +266,7 @@ mod tests {
 
         let broker = MockBroker::new("ACC-1".to_string(), 10_000.0);
         broker.set_price("TEST", 100.0).await;
-        let strategy = IntervalStrategy::with_config(cfg_interval(3600));
+        let strategy = strategy_always_open(3600);
 
         // First call fires the schedule.
         let first = strategy.analyze(&broker, "TEST").await.unwrap();
@@ -272,7 +292,7 @@ mod tests {
             order_type: OrderType::Market,
             instrument: None,
         };
-        let strategy = IntervalStrategy::with_config(cfg);
+        let strategy = strategy_always_open(3600).with_config_gate(cfg);
         let signals = strategy.analyze(&broker, "TEST").await.unwrap();
 
         assert_eq!(signals[0].action, OrderAction::Sell);
@@ -298,7 +318,7 @@ mod tests {
             instrument: Some("SBER".to_string()),
             ..Default::default()
         };
-        let strategy = IntervalStrategy::with_config(cfg);
+        let strategy = strategy_always_open(3600).with_config_gate(cfg);
         let signals = strategy.analyze(&broker, "GAZP").await.unwrap();
         assert!(signals.is_empty(), "GAZP is not the configured instrument");
     }
@@ -336,22 +356,28 @@ mod tests {
 
     #[tokio::test]
     async fn test_closed_market_defers_to_open() {
-        // The calendar gate is time-dependent; the deferral logic itself is
-        // exercised via the schedule state. This test drives analyze against
-        // a stubbed calendar through the public API only when the market is
-        // open, so it asserts the open-market path end-to-end and the
-        // deferral flag separately (see test_monotonic_schedule_state).
+        // Spec: an execution that comes due while the market is closed fires
+        // at the next session open — it is not skipped and not re-scheduled.
         use crate::broker::mock::MockBroker;
 
         let broker = MockBroker::new("ACC-1".to_string(), 10_000.0);
         broker.set_price("TEST", 100.0).await;
-        let strategy = IntervalStrategy::with_config(cfg_interval(3600));
+        let closed: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(|| false);
+        let strategy = IntervalStrategy::with_config(cfg_interval(3600)).with_market_gate(closed);
 
-        // While we cannot force the calendar closed from here, we can assert
-        // that after a successful execution the schedule does not refire.
-        let first = strategy.analyze(&broker, "TEST").await.unwrap();
-        assert_eq!(first.len(), 1);
-        let again = strategy.analyze(&broker, "TEST").await.unwrap();
-        assert!(again.is_empty());
+        // Market closed: no signal, execution deferred.
+        assert!(
+            strategy.analyze(&broker, "TEST").await.unwrap().is_empty(),
+            "closed market defers"
+        );
+
+        // Session opens: the deferred execution fires immediately.
+        let open: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(|| true);
+        let strategy = strategy.with_market_gate(open);
+        let first_open = strategy.analyze(&broker, "TEST").await.unwrap();
+        assert_eq!(first_open.len(), 1, "deferred execution fires at open");
+
+        // And the interval gate applies again afterwards.
+        assert!(strategy.analyze(&broker, "TEST").await.unwrap().is_empty());
     }
 }

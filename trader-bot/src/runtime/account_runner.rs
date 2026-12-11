@@ -39,6 +39,14 @@ pub struct AiServices<'a> {
     pub model_name: &'a str,
     /// Perplexica research, absent when use_perplexica is off
     pub research: Option<&'a ResearchAgent>,
+    /// Multi-step research graph (plan 08); preferred over `research` when set
+    pub graph_researcher: Option<&'a trader_bot::agent::research_graph::ResearchGraphRunner>,
+    /// Finam MCP data client (analysis-only: candles/quotes for accounts
+    /// without a Tinkoff SDK), wired when Finam credentials exist
+    pub finam_data: Option<&'a trader_bot::broker::finam_mcp::FinamMcpData>,
+    /// T-Invest MCP data client (analysis-only: candles/quotes for accounts
+    /// without a Tinkoff SDK), wired when a T-Invest token exists
+    pub tinvest_data: Option<&'a trader_bot::broker::t_invest_mcp::TInvestMcpData>,
     /// ONNX session, present only when FinBERT initialized
     pub finbert: Option<Arc<FinBertInference>>,
     /// A real `llm_config` exists (spec: without it the bot trades
@@ -236,7 +244,9 @@ pub async fn run_ai_account(
         log::info!("[{}] Analyzing {}", aid, instrument.ticker);
 
         // 1. Wick-aware exit check before making new decisions
-        let candles = get_candles_for_analysis(account, ab, instrument).await;
+        let candles =
+            get_candles_for_analysis(account, ab, instrument, svc.tinvest_data, svc.finam_data)
+                .await;
         // Broker stops for this ticker, taken before the check: the check removes
         // the position, and a surviving sibling stop would reverse the account.
         let stop_ids = tracker.take_stop_orders(&instrument.ticker);
@@ -342,15 +352,19 @@ pub async fn run_ai_account(
             None
         };
 
-        // Perplexica research runs three lookups in parallel; a total failure
+        // Research source: the multi-step graph (plan 08) when enabled, the
+        // legacy three-query Perplexica agent otherwise. A total failure
         // leaves market_research empty rather than blocking the decision.
-        let market_research = match svc.research {
-            Some(research) => {
-                research
-                    .research(&instrument.ticker, &instrument.name)
-                    .await
-            }
-            None => None,
+        let market_research = match svc.graph_researcher {
+            Some(runner) => runner.research(&instrument.ticker, &instrument.name).await,
+            None => match svc.research {
+                Some(research) => {
+                    research
+                        .research(&instrument.ticker, &instrument.name)
+                        .await
+                }
+                None => None,
+            },
         };
 
         // Per-instrument detector: interleaving prices of different tickers
@@ -652,10 +666,13 @@ fn llm_config_enabled(account: &AccountConfig, svc: &AiServices<'_>) -> bool {
             .unwrap_or(false)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn get_candles_for_analysis(
     account: &AccountConfig,
     ab: &AccountBroker,
     instrument: &config::InstrumentConfig,
+    tinvest_data: Option<&trader_bot::broker::t_invest_mcp::TInvestMcpData>,
+    finam_data: Option<&trader_bot::broker::finam_mcp::FinamMcpData>,
 ) -> Vec<HistoricCandle> {
     if let Some(ref sdk) = ab.sdk {
         let days = account.strategy.parameters.days_back_to_consider;
@@ -669,6 +686,48 @@ async fn get_candles_for_analysis(
             }
             Err(e) => {
                 log::warn!("Candle error: {}", e);
+                vec![]
+            }
+        }
+    } else if let Some(data) = tinvest_data {
+        // Analysis-only T-Invest MCP tool: same instruments the gRPC SDK
+        // would serve, without an SDK connection.
+        let days = account.strategy.parameters.days_back_to_consider;
+        let interval =
+            trader_bot::core::CandleInterval::parse(&account.strategy.parameters.interval_size)
+                .unwrap_or(trader_bot::core::CandleInterval::Min5);
+        match data.candles(&instrument.ticker, interval, days).await {
+            Ok(candles) => {
+                log::info!(
+                    "Loaded {} candles for {} via T-Invest MCP",
+                    candles.len(),
+                    instrument.ticker
+                );
+                candles.iter().map(to_historic).collect()
+            }
+            Err(e) => {
+                log::warn!("T-Invest MCP candle error for {}: {}", instrument.ticker, e);
+                vec![]
+            }
+        }
+    } else if let Some(data) = finam_data {
+        // Analysis-only Finam MCP tool: candles without a Tinkoff SDK. The
+        // figi field carries the Finam `TICKER@MIC` form for Finam accounts.
+        let days = account.strategy.parameters.days_back_to_consider;
+        let interval =
+            trader_bot::core::CandleInterval::parse(&account.strategy.parameters.interval_size)
+                .unwrap_or(trader_bot::core::CandleInterval::Min5);
+        match data.candles(&instrument.figi, interval, days).await {
+            Ok(candles) => {
+                log::info!(
+                    "Loaded {} candles for {} via Finam MCP",
+                    candles.len(),
+                    instrument.ticker
+                );
+                candles.iter().map(to_historic).collect()
+            }
+            Err(e) => {
+                log::warn!("Finam MCP candle error for {}: {}", instrument.ticker, e);
                 vec![]
             }
         }
@@ -739,6 +798,30 @@ fn candles_to_levels(candles: &[HistoricCandle]) -> Vec<OrderBookLevel> {
             })
         })
         .collect()
+}
+
+/// core Candle → SDK HistoricCandle for the analysis pipeline.
+fn to_historic(c: &trader_bot::core::Candle) -> HistoricCandle {
+    fn quotation(v: f64) -> t_invest_sdk::api::Quotation {
+        let units = v.trunc() as i64;
+        let nano = ((v - units as f64) * 1e9).round() as i32;
+        t_invest_sdk::api::Quotation { units, nano }
+    }
+    HistoricCandle {
+        open: Some(quotation(c.open)),
+        high: Some(quotation(c.high)),
+        low: Some(quotation(c.low)),
+        close: Some(quotation(c.close)),
+        volume: c.volume as i64,
+        time: Some(prost_types::Timestamp {
+            seconds: c.time.timestamp(),
+            nanos: c.time.timestamp_subsec_nanos() as i32,
+        }),
+        is_complete: true,
+        candle_source: 0,
+        volume_buy: 0,
+        volume_sell: 0,
+    }
 }
 
 #[cfg(test)]

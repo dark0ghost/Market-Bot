@@ -223,6 +223,124 @@ async fn main() -> Result<()> {
         _ => None,
     };
 
+    // ── 3a2. Finam MCP data tool (analysis-only) ──────────────────────
+    // Candles/quotes for accounts without a Tinkoff SDK. Read-only: Finam
+    // provides no account management over MCP (2026-12-11).
+    let finam_data: Option<Arc<trader_bot::broker::finam_mcp::FinamMcpData>> = {
+        let finam_cred = config
+            .credential
+            .additional_keys
+            .as_ref()
+            .and_then(|keys| keys.iter().find(|k| k.broker == "finam"));
+        let finam_account = config
+            .accounts
+            .iter()
+            .find(|a| a.broker.starts_with("finam"))
+            .and_then(|a| a.account_id.clone());
+        match (finam_cred, finam_account) {
+            (Some(cred), Some(account_id)) => {
+                match trader_bot::mcp::client::McpClient::connect(
+                    trader_bot::mcp::client::McpTransport::StdioChild {
+                        command: "uvx".into(),
+                        args: vec!["finam-mcp-server@0.2.0".into()],
+                        env: [
+                            ("FINAM_API_KEY".to_string(), cred.api_key.clone()),
+                            ("FINAM_ACCOUNT_ID".to_string(), account_id),
+                        ]
+                        .into(),
+                    },
+                )
+                .await
+                {
+                    Ok(client) => {
+                        log::info!("Finam MCP data tool: connected (analysis-only)");
+                        Some(Arc::new(trader_bot::broker::finam_mcp::FinamMcpData::new(
+                            Arc::new(client),
+                        )))
+                    }
+                    Err(e) => {
+                        log::warn!("Finam MCP data tool unavailable ({e})");
+                        None
+                    }
+                }
+            }
+            _ => None,
+        }
+    };
+
+    // ── 3a3. T-Invest MCP data tool (analysis-only) ───────────────────
+    // Candles/quotes for accounts without a Tinkoff SDK (mock/finam
+    // accounts). Read-only: trading goes through the gRPC SDK broker.
+    let tinvest_data: Option<Arc<trader_bot::broker::t_invest_mcp::TInvestMcpData>> = {
+        let has_data_consumer = config
+            .accounts
+            .iter()
+            .any(|a| matches!(a.broker.as_str(), "mock" | "finam"));
+        let token = &config.credential.token;
+        if has_data_consumer && !token.is_empty() && !token.contains("YOU") {
+            let endpoint = if matches!(config.mode, config::WorkingMode::Sandbox) {
+                trader_bot::broker::t_invest_mcp::SANDBOX_URL
+            } else {
+                trader_bot::broker::t_invest_mcp::PROD_URL
+            };
+            match trader_bot::mcp::client::McpClient::connect(
+                trader_bot::mcp::client::McpTransport::Http {
+                    endpoint: endpoint.to_string(),
+                    auth_header: token.clone(),
+                },
+            )
+            .await
+            {
+                Ok(client) => {
+                    log::info!("T-Invest MCP data tool: connected (analysis-only)");
+                    Some(Arc::new(
+                        trader_bot::broker::t_invest_mcp::TInvestMcpData::new(Arc::new(client)),
+                    ))
+                }
+                Err(e) => {
+                    log::warn!("T-Invest MCP data tool unavailable ({e})");
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    };
+
+    // ── 3b. Research graph (plan 08, off by default) ──────────────────
+    let graph_researcher: Option<Arc<trader_bot::agent::research_graph::ResearchGraphRunner>> =
+        match config.research.as_ref().filter(|r| r.enabled) {
+            Some(cfg) => {
+                let perplexica_cfg = config
+                    .perplexica
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("[research].enabled requires a [perplexica] section"))?;
+                match trader_bot::agent::research_graph::ResearchGraphRunner::from_config(
+                    cfg,
+                    perplexica_cfg,
+                    ollama.clone(),
+                )
+                .await
+                {
+                    Ok(runner) => {
+                        log::info!(
+                            "Research graph: enabled (refinements {}, token budget {}, per day {}, redis {})",
+                            cfg.max_refinements,
+                            cfg.token_budget,
+                            cfg.tokens_per_day,
+                            cfg.redis_url
+                        );
+                        Some(Arc::new(runner))
+                    }
+                    Err(e) => {
+                        log::warn!("Research graph unavailable ({e}) — legacy research path");
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
+
     // ── 4. Init per-account brokers ───────────────────────────────────
     let mut account_brokers: Vec<(&config::AccountConfig, AccountBroker)> = Vec::new();
     for account in &config.accounts {
@@ -359,6 +477,9 @@ async fn main() -> Result<()> {
         model_name: &model_name,
         research: research_agent.as_deref(),
         finbert: finbert_inference.clone(),
+        graph_researcher: graph_researcher.as_deref(),
+        finam_data: finam_data.as_deref(),
+        tinvest_data: tinvest_data.as_deref(),
         llm_configured: config.llm_config.is_some(),
     };
     // One Ctrl+C watcher for the whole process, fanned out to the account loop

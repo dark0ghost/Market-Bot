@@ -51,6 +51,12 @@ ollama-rs = { version = "0.3.1", features = ["stream", "macros", "tool-implement
 async-trait = "0.1"
 uuid = { version = "1", features = ["v4"] }
 quick-xml = "0.41"
+
+# ─── Research graph (plan 08, stage 1) ────────────────────────────────
+# Rust implementation of LangGraph: StateGraph + SQLite checkpoints for the
+# multi-step research pipeline (search → assess → refine → synthesize).
+langgraph = { version = "0.2.5", features = ["sqlite"] }
+redis = { version = "0.32", default-features = false, features = ["tokio-comp", "connection-manager"] }
 rmcp = { version = "3.5.1", features = ["client", "reqwest", "transport-child-process", "transport-streamable-http-client-reqwest"], default-features = false }
 
 [dev-dependencies]

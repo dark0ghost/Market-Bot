@@ -25,27 +25,47 @@ The system SHALL expose current portfolio state.
 - **THEN** responds with JSON portfolio: balance, positions with PnL, total value
 
 #### Scenario: Position details available
-- **WHEN** GET positions route called
-- **THEN** responds with per-position details (instrument, quantity, avg price, current price, pnl)
+- **WHEN** GET `/api/positions` called
+- **THEN** responds with a flat JSON array; each entry carries the source label
+  `broker/account_id` plus instrument, quantity, average price, current price, pnl,
+  pnl_pct, and total value
 
+#### Scenario: Broker failure degrades gracefully
+- **WHEN** one broker fails to answer while others succeed
+- **THEN** the positions of the answering brokers are returned and the failure is
+  reported in an `unavailable` list instead of failing the whole request
 ### Requirement: Dashboard serves orders
 The system SHALL expose order information.
 
 #### Scenario: Active orders listed
-- **WHEN** GET orders route called
-- **THEN** responds with JSON list of active orders (id, instrument, side, status, filled qty)
+- **WHEN** GET `/api/orders` called
+- **THEN** responds with a flat JSON array of active orders: source label
+  `broker/account_id`, order_id, client_order_id, instrument, side, quantity,
+  filled quantity, price, status, created_at
 
+#### Scenario: Broker failure degrades gracefully
+- **WHEN** one broker fails to answer while others succeed
+- **THEN** the orders of the answering brokers are returned and the failure is
+  reported in an `unavailable` list instead of failing the whole request
 ### Requirement: Dashboard serves decisions and analysis
 The system SHALL expose recent AI decisions for transparency.
 
 #### Scenario: Decision history listed
-- **WHEN** GET decisions route called
-- **THEN** responds with recent decisions: ticker, action, confidence, rationale, timestamp
+- **WHEN** GET `/api/decisions` called with an optional `limit` query parameter
+- **THEN** responds with the most recent decisions merged from all agent memories,
+  newest first, capped at the limit (default 50): ticker, action, confidence,
+  rationale, provider, timestamp
 
 #### Scenario: Analysis details available
-- **WHEN** analysis route called
-- **THEN** responds with latest technical analysis, sentiment, and proposal breakdown
+- **WHEN** GET `/api/analysis` called
+- **THEN** responds with the latest per-ticker analysis snapshots: price, market
+  regime, technical summary (trend, RSI, MACD, recommendation), news sentiment,
+  fundamental rating, and the last decision with its rationale
 
+#### Scenario: Analysis feed survives dashboard absence
+- **WHEN** the dashboard is disabled or its endpoints are not polled
+- **THEN** the trading loop keeps publishing analysis snapshots without awaiting
+  or erroring on any consumer
 ### Requirement: Dashboard serves strategy status
 The system SHALL expose strategy registry state.
 
@@ -62,8 +82,7 @@ The system SHALL serialize all responses as JSON with appropriate content type.
 
 #### Scenario: Unknown route returns 404 JSON
 - **WHEN** unknown path requested
-- **THEN** 404 response returned
-
+- **THEN** 404 response returned with a JSON body
 ### Requirement: Dashboard binds only when configured
 The system SHALL start the HTTP server only when dashboard config present.
 

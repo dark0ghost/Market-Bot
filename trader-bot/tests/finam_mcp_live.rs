@@ -27,17 +27,15 @@ async fn finam_mcp_stdio_lists_expected_tools() {
         .into_iter()
         .map(|t| t.name.to_string())
         .collect();
-    for tool in [
-        "account_get_account_info",
-        "market_data_get_bars",
-        "market_data_get_last_quote",
-        "market_data_get_order_book",
-        "order_place_order",
-        "order_cancel_order",
-        "order_get_orders",
-        "order_get_order",
-    ] {
-        assert!(names.iter().any(|n| n == tool), "missing tool {tool}");
+    // Analysis-only probe: the market-data/account tools the bot's data
+    // client calls. Trading tools (`order_place_order`, ...) are NOT expected —
+    // Finam does not provide account management over MCP (2026-12-11); all
+    // order-placement code was removed from the adapter.
+    use trader_bot::broker::finam_mcp::EXPECTED_DATA_TOOLS;
+    for tool in EXPECTED_DATA_TOOLS {
+        if !names.iter().any(|n| n == tool) {
+            panic!("expected data tool missing: {tool} (server exposes: {names:?})");
+        }
     }
 }
 
@@ -53,5 +51,14 @@ async fn finam_mcp_http_lists_tools() {
     .await
     .expect("connect");
     let tools = client.list_tools().await.unwrap();
-    assert!(tools.iter().any(|t| t.name == "order_place_order"));
+    let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
+    eprintln!("finam mcp http tools: {names:?}");
+    // Tools/list is an availability probe: trading tools are not asserted
+    // (Finam does not provide account management over MCP).
+    assert!(
+        names
+            .iter()
+            .any(|n| n.contains("market_data") || n.contains("account") || n.contains("news")),
+        "no data tools on the server: {names:?}"
+    );
 }
