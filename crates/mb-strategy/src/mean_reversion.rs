@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use ta::Next;
 use ta::indicators::{BollingerBands, RelativeStrengthIndex};
 
-use crate::core::*;
+use mb_core::*;
 
 /// Bars of history requested per analysis (Bollinger + lookback warm-up).
 const BARS: u32 = 120;
@@ -21,60 +21,7 @@ pub struct MeanReversionStrategy {
     quantity_limit: u32,
 }
 
-/// Configuration; serde defaults match the spec examples.
-#[derive(Debug, Clone, serde::Deserialize, serde::Serialize, PartialEq)]
-pub struct MeanReversionConfig {
-    #[serde(default = "default_bb_period")]
-    pub bb_period: usize,
-    #[serde(default = "default_bb_std_dev")]
-    pub bb_std_dev: f64,
-    #[serde(default = "default_rsi_period")]
-    pub rsi_period: usize,
-    #[serde(default = "default_rsi_overbought")]
-    pub rsi_overbought: f64,
-    #[serde(default = "default_rsi_oversold")]
-    pub rsi_oversold: f64,
-    #[serde(default = "default_lookback")]
-    pub lookback_period: usize,
-    #[serde(default = "default_z_threshold")]
-    pub z_score_threshold: f64,
-}
-
-fn default_bb_period() -> usize {
-    20
-}
-fn default_bb_std_dev() -> f64 {
-    2.0
-}
-fn default_rsi_period() -> usize {
-    14
-}
-fn default_rsi_overbought() -> f64 {
-    70.0
-}
-fn default_rsi_oversold() -> f64 {
-    30.0
-}
-fn default_lookback() -> usize {
-    20
-}
-fn default_z_threshold() -> f64 {
-    2.0
-}
-
-impl Default for MeanReversionConfig {
-    fn default() -> Self {
-        MeanReversionConfig {
-            bb_period: default_bb_period(),
-            bb_std_dev: default_bb_std_dev(),
-            rsi_period: default_rsi_period(),
-            rsi_overbought: default_rsi_overbought(),
-            rsi_oversold: default_rsi_oversold(),
-            lookback_period: default_lookback(),
-            z_score_threshold: default_z_threshold(),
-        }
-    }
-}
+pub use mb_config::MeanReversionConfig;
 
 /// Latest Bollinger band values.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -402,7 +349,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_buy_at_lower_band_with_oversold_rsi() {
-        use crate::broker::mock::MockBroker;
+        use mb_broker::mock::MockBroker;
 
         // Oscillating series (real variance) with a sharp crash at the end:
         // price pierces the lower band, RSI collapses, |z| is large.
@@ -439,7 +386,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_sell_at_upper_band_with_overbought_rsi() {
-        use crate::broker::mock::MockBroker;
+        use mb_broker::mock::MockBroker;
 
         let mut closes: Vec<f64> = (0..40)
             .map(|i| 100.0 + if i % 2 == 0 { 3.0 } else { -3.0 })
@@ -467,7 +414,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_z_score_threshold_blocks_insignificant_moves() {
-        use crate::broker::mock::MockBroker;
+        use mb_broker::mock::MockBroker;
 
         // A mild dip below the band: price outside the band but |z| < 2 →
         // no signal. A tiny threshold change makes the z filter strict.
@@ -492,7 +439,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_rsi_gate_blocks_band_pierce_without_oversold() {
-        use crate::broker::mock::MockBroker;
+        use mb_broker::mock::MockBroker;
 
         // The oscillator+crash series pierces the lower band with a big |z|,
         // but its RSI stays in the high 30s: with the default oversold = 30
@@ -523,7 +470,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_quiet_market_yields_no_signal() {
-        use crate::broker::mock::MockBroker;
+        use mb_broker::mock::MockBroker;
 
         // Narrow oscillation around the middle band: nothing extreme happens.
         let closes: Vec<f64> = (0..60)

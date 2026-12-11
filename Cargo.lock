@@ -1651,6 +1651,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "mb-api"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "axum 0.7.9",
+ "chrono",
+ "futures",
+ "log",
+ "mb-analysis",
+ "mb-core",
+ "mb-decision",
+ "mb-strategy",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "mb-backtest"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "log",
+ "mb-core",
+ "mb-decision",
+ "mb-execution",
+ "tokio",
+]
+
+[[package]]
 name = "mb-broker"
 version = "0.3.0"
 dependencies = [
@@ -1667,6 +1699,18 @@ dependencies = [
  "t-invest-sdk",
  "tokio",
  "uuid",
+]
+
+[[package]]
+name = "mb-config"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "mb-core",
+ "mb-mcp",
+ "mb-research",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1758,6 +1802,27 @@ dependencies = [
  "redis",
  "serde",
  "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "mb-strategy"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "llm-pipeline",
+ "log",
+ "mb-analysis",
+ "mb-broker",
+ "mb-config",
+ "mb-core",
+ "mb-decision",
+ "mb-execution",
+ "serde",
+ "t-invest-sdk",
+ "ta",
  "tokio",
 ]
 
@@ -3502,25 +3567,25 @@ version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "axum 0.7.9",
  "chrono",
- "futures",
  "llm-pipeline",
  "log",
  "mb-analysis",
+ "mb-api",
+ "mb-backtest",
  "mb-broker",
+ "mb-config",
  "mb-core",
  "mb-decision",
  "mb-execution",
  "mb-mcp",
  "mb-ml",
  "mb-research",
+ "mb-strategy",
  "prost-types",
  "reqwest 0.12.28",
- "serde",
  "serde_json",
  "t-invest-sdk",
- "ta",
  "thiserror",
  "tokio",
 ]

@@ -3,9 +3,9 @@ use std::sync::Arc;
 use anyhow::Result;
 use async_trait::async_trait;
 
-use crate::agent::TradingAgent;
-use crate::config::AiConfig;
-use crate::core::{Broker, OrderAction, Signal, Strategy, StrategyKind};
+use mb_config::AiConfig;
+use mb_core::{Broker, OrderAction, Signal, Strategy, StrategyKind};
+use mb_decision::agent::TradingAgent;
 
 /// AI-powered trading strategy
 ///
@@ -102,13 +102,13 @@ impl Strategy for AiStrategy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::{Action, CurrentPosition, DecisionContext, OllamaQuery, TimeHorizon};
-    use crate::analysis::{
+    use mb_analysis::{
         BollingerValues, CompanyRating, FinancialHealthMetrics, FundamentalAnalysis, GrowthMetrics,
         MacdValues, MarketRegime, ProfitabilityMetrics, Recommendation, Sentiment,
         TechnicalAnalysis, Trend, ValuationMetrics,
     };
-    use crate::config::RiskManagementConfig;
+    use mb_config::RiskManagementConfig;
+    use mb_decision::agent::{Action, CurrentPosition, DecisionContext, OllamaQuery, TimeHorizon};
 
     // ─── AiStrategy config tests ─────────────────────────────────────
 
@@ -222,7 +222,7 @@ mod tests {
             ticker: "SBER".to_string(),
             company_name: "Sberbank".to_string(),
             current_price: 100.0,
-            news_sentiment: Some(crate::analysis::NewsSentiment {
+            news_sentiment: Some(mb_analysis::NewsSentiment {
                 ticker: "SBER".to_string(),
                 overall_sentiment: Sentiment::Positive,
                 sentiment_score: 0.6,
@@ -247,7 +247,7 @@ mod tests {
                     lower: 90.0,
                     bandwidth: 0.1,
                 }),
-                volume_analysis: crate::analysis::VolumeAnalysis {
+                volume_analysis: mb_analysis::VolumeAnalysis {
                     current_volume: 2000.0,
                     avg_volume: 1000.0,
                     volume_ratio: 2.0,
@@ -299,7 +299,7 @@ mod tests {
             ticker: "SBER".to_string(),
             company_name: "Sberbank".to_string(),
             current_price: 250.0,
-            news_sentiment: Some(crate::analysis::NewsSentiment {
+            news_sentiment: Some(mb_analysis::NewsSentiment {
                 ticker: "SBER".to_string(),
                 overall_sentiment: Sentiment::Negative,
                 sentiment_score: -0.5,
@@ -324,7 +324,7 @@ mod tests {
                     lower: 240.0,
                     bandwidth: 0.08,
                 }),
-                volume_analysis: crate::analysis::VolumeAnalysis {
+                volume_analysis: mb_analysis::VolumeAnalysis {
                     current_volume: 5000.0,
                     avg_volume: 2000.0,
                     volume_ratio: 2.5,
@@ -372,7 +372,7 @@ mod tests {
             ticker: "TTECH".to_string(),
             company_name: "T-Technologies".to_string(),
             current_price: 100.0,
-            news_sentiment: Some(crate::analysis::NewsSentiment {
+            news_sentiment: Some(mb_analysis::NewsSentiment {
                 ticker: "TTECH".to_string(),
                 overall_sentiment: Sentiment::Neutral,
                 sentiment_score: 0.0,
@@ -397,7 +397,7 @@ mod tests {
                     lower: 95.0,
                     bandwidth: 0.1,
                 }),
-                volume_analysis: crate::analysis::VolumeAnalysis {
+                volume_analysis: mb_analysis::VolumeAnalysis {
                     current_volume: 1000.0,
                     avg_volume: 1000.0,
                     volume_ratio: 1.0,
@@ -458,7 +458,7 @@ mod tests {
                 rsi: Some(45.0),
                 macd: None,
                 bollinger: None,
-                volume_analysis: crate::analysis::VolumeAnalysis {
+                volume_analysis: mb_analysis::VolumeAnalysis {
                     current_volume: 1000.0,
                     avg_volume: 500.0,
                     volume_ratio: 2.0,
@@ -494,7 +494,7 @@ mod tests {
             ticker: "TEST".to_string(),
             company_name: "Test".to_string(),
             current_price: 100.0,
-            news_sentiment: Some(crate::analysis::NewsSentiment {
+            news_sentiment: Some(mb_analysis::NewsSentiment {
                 ticker: "TEST".to_string(),
                 overall_sentiment: Sentiment::Positive,
                 sentiment_score: 0.3,
@@ -529,7 +529,7 @@ mod tests {
             ticker: "SBER".to_string(),
             company_name: "Sberbank".to_string(),
             current_price: 100.0,
-            news_sentiment: Some(crate::analysis::NewsSentiment {
+            news_sentiment: Some(mb_analysis::NewsSentiment {
                 ticker: "SBER".to_string(),
                 overall_sentiment: Sentiment::Positive,
                 sentiment_score: 0.5,
@@ -545,7 +545,7 @@ mod tests {
                 rsi: Some(52.0),
                 macd: None,
                 bollinger: None,
-                volume_analysis: crate::analysis::VolumeAnalysis {
+                volume_analysis: mb_analysis::VolumeAnalysis {
                     current_volume: 1500.0,
                     avg_volume: 1000.0,
                     volume_ratio: 1.5,
@@ -607,7 +607,7 @@ mod tests {
             ticker: "TEST".to_string(),
             company_name: "Test".to_string(),
             current_price: 50.0,
-            news_sentiment: Some(crate::analysis::NewsSentiment {
+            news_sentiment: Some(mb_analysis::NewsSentiment {
                 ticker: "TEST".to_string(),
                 overall_sentiment: Sentiment::Positive,
                 sentiment_score: 0.8,
@@ -623,7 +623,7 @@ mod tests {
                 rsi: Some(60.0),
                 macd: None,
                 bollinger: None,
-                volume_analysis: crate::analysis::VolumeAnalysis {
+                volume_analysis: mb_analysis::VolumeAnalysis {
                     current_volume: 5000.0,
                     avg_volume: 1000.0,
                     volume_ratio: 5.0,

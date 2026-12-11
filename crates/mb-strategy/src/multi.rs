@@ -8,8 +8,8 @@ use anyhow::Result;
 use async_trait::async_trait;
 use std::collections::HashMap;
 
-use crate::core::*;
-use crate::provider::signal_aggregator::SignalAggregator;
+use mb_core::*;
+use mb_decision::provider::signal_aggregator::SignalAggregator;
 
 /// Consecutive errors before a sub-strategy is benched (spec: disable a
 /// repeatedly failing strategy and redistribute its weight).
@@ -223,7 +223,7 @@ impl Strategy for MultiStrategy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::broker::MockBroker;
+    use mb_broker::MockBroker;
     use std::collections::HashMap;
 
     fn candles(closes: &[f64]) -> Vec<Candle> {
@@ -332,7 +332,7 @@ mod tests {
 
     #[tokio::test]
     async fn failing_strategy_is_benched_after_repeated_errors() {
-        use crate::broker::MockBroker;
+        use mb_broker::MockBroker;
 
         let broker = MockBroker::new("A".into(), 1_000_000.0);
         broker.set_price("SBER", 100.0).await;
@@ -341,7 +341,7 @@ mod tests {
         assert!(multi.benched().is_empty());
 
         // MAX_CONSECUTIVE_ERRORS failures bench the strategy.
-        for _ in 0..crate::strategy::multi::MAX_CONSECUTIVE_ERRORS {
+        for _ in 0..crate::multi::MAX_CONSECUTIVE_ERRORS {
             multi.analyze(&broker, "SBER").await.unwrap();
         }
         assert_eq!(multi.benched(), vec!["failing".to_string()]);
@@ -385,7 +385,7 @@ mod tests {
 
     #[tokio::test]
     async fn benched_strategy_recovers_on_probe() {
-        use crate::broker::MockBroker;
+        use mb_broker::MockBroker;
         use std::sync::Arc;
 
         let broker = MockBroker::new("A".into(), 1_000_000.0);
@@ -395,7 +395,7 @@ mod tests {
             fail: failing_flag.clone(),
         });
         let mut multi = MultiStrategy::new(vec![failing], HashMap::new());
-        for _ in 0..crate::strategy::multi::MAX_CONSECUTIVE_ERRORS {
+        for _ in 0..crate::multi::MAX_CONSECUTIVE_ERRORS {
             multi.analyze(&broker, "SBER").await.unwrap();
         }
         assert_eq!(multi.benched(), vec!["failing".to_string()]);
@@ -404,7 +404,7 @@ mod tests {
         // `set_fail` goes through the same `Arc` the strategy itself holds —
         // the switchable flag is an `AtomicBool`, shared via a clone.
         failing_flag.store(false, std::sync::atomic::Ordering::SeqCst);
-        for _ in 0..crate::strategy::multi::PROBE_EVERY_TICKS + 1 {
+        for _ in 0..crate::multi::PROBE_EVERY_TICKS + 1 {
             multi.on_tick(&broker).await.unwrap();
         }
         assert!(multi.benched().is_empty(), "recovered strategy returns");

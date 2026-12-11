@@ -1,10 +1,10 @@
-use crate::config::RiskManagementConfig;
-use crate::core::{OrderAction, OrderStatus};
-use crate::execution::position_manager::{AccountSnapshot, OrderResult, PositionManager};
-use crate::execution::risk_gate::{self, PreTradeCheck, PreTradeInput};
-use crate::strategy::grid::{GridLevel, GridState, GridStrategy, OrderSide};
+use crate::grid::{GridLevel, GridState, GridStrategy, OrderSide};
 use anyhow::Result;
 use log::{error, info, warn};
+use mb_config::RiskManagementConfig;
+use mb_core::{OrderAction, OrderStatus};
+use mb_execution::position_manager::{AccountSnapshot, OrderResult, PositionManager};
+use mb_execution::risk_gate::{self, PreTradeCheck, PreTradeInput};
 use t_invest_sdk::TInvestSdk;
 
 /// Grid order placement result
@@ -473,8 +473,8 @@ pub struct RebalanceResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::GridConfig;
-    use crate::core::OrderStatus;
+    use mb_config::GridConfig;
+    use mb_core::OrderStatus;
 
     #[test]
     fn test_rebalance_result_debug() {

@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use ta::Next;
 use ta::indicators::RelativeStrengthIndex;
 
-use crate::core::*;
+use mb_core::*;
 
 /// Bars of history requested per analysis (slow MA + MACD warm-up + slack).
 const BARS: u32 = 160;
@@ -25,70 +25,7 @@ pub struct MomentumStrategy {
     quantity_limit: u32,
 }
 
-/// Indicator configuration; serde defaults match the spec examples so an
-/// account without `momentum_config` keeps sane periods.
-#[derive(Debug, Clone, serde::Deserialize, serde::Serialize, PartialEq)]
-pub struct MomentumConfig {
-    #[serde(default = "default_fast_ma")]
-    pub fast_ma_period: usize,
-    #[serde(default = "default_slow_ma")]
-    pub slow_ma_period: usize,
-    #[serde(default = "default_rsi_period")]
-    pub rsi_period: usize,
-    #[serde(default = "default_rsi_overbought")]
-    pub rsi_overbought: f64,
-    #[serde(default = "default_rsi_oversold")]
-    pub rsi_oversold: f64,
-    #[serde(default = "default_macd_fast")]
-    pub macd_fast: usize,
-    #[serde(default = "default_macd_slow")]
-    pub macd_slow: usize,
-    #[serde(default = "default_macd_signal")]
-    pub macd_signal: usize,
-    #[serde(default)]
-    pub confirmation_bars: usize,
-}
-
-fn default_fast_ma() -> usize {
-    10
-}
-fn default_slow_ma() -> usize {
-    50
-}
-fn default_rsi_period() -> usize {
-    14
-}
-fn default_rsi_overbought() -> f64 {
-    70.0
-}
-fn default_rsi_oversold() -> f64 {
-    30.0
-}
-fn default_macd_fast() -> usize {
-    12
-}
-fn default_macd_slow() -> usize {
-    26
-}
-fn default_macd_signal() -> usize {
-    9
-}
-
-impl Default for MomentumConfig {
-    fn default() -> Self {
-        MomentumConfig {
-            fast_ma_period: default_fast_ma(),
-            slow_ma_period: default_slow_ma(),
-            rsi_period: default_rsi_period(),
-            rsi_overbought: default_rsi_overbought(),
-            rsi_oversold: default_rsi_oversold(),
-            macd_fast: default_macd_fast(),
-            macd_slow: default_macd_slow(),
-            macd_signal: default_macd_signal(),
-            confirmation_bars: 0,
-        }
-    }
-}
+pub use mb_config::MomentumConfig;
 
 impl MomentumStrategy {
     pub fn new(interval_size: String, quantity_limit: u32) -> Self {
@@ -486,7 +423,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_golden_cross_triggers_buy() {
-        use crate::broker::mock::MockBroker;
+        use mb_broker::mock::MockBroker;
 
         // The jump drives the ta-crate RSI past 70, so the overbought gate is
         // widened here; the gate itself is covered by its own test below.
@@ -511,7 +448,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_death_cross_triggers_sell() {
-        use crate::broker::mock::MockBroker;
+        use mb_broker::mock::MockBroker;
 
         let cfg = MomentumConfig {
             rsi_overbought: 100.0, // gate disabled — geometry is under test
@@ -569,7 +506,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_confirmed_golden_cross_still_emits() {
-        use crate::broker::mock::MockBroker;
+        use mb_broker::mock::MockBroker;
 
         // On the long golden-cross history the histogram has been positive for
         // more than 5 bars, so the confirmation gate must pass.
@@ -593,7 +530,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_rsi_gate_blocks_overbought_buys() {
-        use crate::broker::mock::MockBroker;
+        use mb_broker::mock::MockBroker;
 
         // The golden-cross series pushes RSI well above the default 70: the
         // cross must NOT buy into it.
@@ -614,7 +551,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_no_cross_yields_no_signal() {
-        use crate::broker::mock::MockBroker;
+        use mb_broker::mock::MockBroker;
 
         // Steady uptrend: MAs are parallel, no fresh cross → no trade.
         let closes: Vec<f64> = (0..80).map(|i| 100.0 + i as f64).collect();

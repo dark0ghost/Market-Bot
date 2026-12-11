@@ -3,8 +3,8 @@ use async_trait::async_trait;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use crate::core::*;
-use crate::strategy::trading_calendar::TradingCalendar;
+use crate::trading_calendar::TradingCalendar;
+use mb_core::*;
 
 /// Interval strategy per spec: executes a fixed action on a fixed schedule,
 /// independent of market conditions (dollar-cost averaging / scheduled
@@ -25,33 +25,7 @@ pub struct IntervalStrategy {
     schedule: Mutex<ScheduleState>,
 }
 
-#[derive(Debug, Clone, serde::Deserialize, serde::Serialize, PartialEq)]
-pub struct IntervalConfig {
-    /// Seconds between executions.
-    pub interval_seconds: u64,
-    /// The fixed action this strategy trades.
-    pub action: OrderAction,
-    /// Exact lots per execution.
-    pub quantity: u32,
-    /// Market (default) or Limit execution.
-    #[serde(default)]
-    pub order_type: OrderType,
-    /// Restrict to one instrument; empty = every instrument the account lists.
-    #[serde(default)]
-    pub instrument: Option<String>,
-}
-
-impl Default for IntervalConfig {
-    fn default() -> Self {
-        IntervalConfig {
-            interval_seconds: 3600,
-            action: OrderAction::Buy,
-            quantity: 10,
-            order_type: OrderType::Market,
-            instrument: None,
-        }
-    }
-}
+pub use mb_config::IntervalConfig;
 
 #[derive(Debug, Clone, Copy)]
 struct ScheduleState {
@@ -262,7 +236,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_first_tick_fires_then_interval_gates() {
-        use crate::broker::mock::MockBroker;
+        use mb_broker::mock::MockBroker;
 
         let broker = MockBroker::new("ACC-1".to_string(), 10_000.0);
         broker.set_price("TEST", 100.0).await;
@@ -281,7 +255,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_signal_carries_quantity_and_order_type() {
-        use crate::broker::mock::MockBroker;
+        use mb_broker::mock::MockBroker;
 
         let broker = MockBroker::new("ACC-1".to_string(), 10_000.0);
         broker.set_price("TEST", 100.0).await;
@@ -310,7 +284,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_other_instruments_are_skipped_when_one_is_configured() {
-        use crate::broker::mock::MockBroker;
+        use mb_broker::mock::MockBroker;
 
         let broker = MockBroker::new("ACC-1".to_string(), 10_000.0);
         broker.set_price("GAZP", 100.0).await;
@@ -358,7 +332,7 @@ mod tests {
     async fn test_closed_market_defers_to_open() {
         // Spec: an execution that comes due while the market is closed fires
         // at the next session open — it is not skipped and not re-scheduled.
-        use crate::broker::mock::MockBroker;
+        use mb_broker::mock::MockBroker;
 
         let broker = MockBroker::new("ACC-1".to_string(), 10_000.0);
         broker.set_price("TEST", 100.0).await;

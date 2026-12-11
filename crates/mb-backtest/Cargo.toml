@@ -1,0 +1,24 @@
+[package]
+name = "mb-backtest"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+description = "Offline candle replay: no-lookahead broker, trading costs, rule-based strategy runner"
+license.workspace = true
+publish = false
+
+[dependencies]
+mb-core = { workspace = true }
+mb-decision = { workspace = true }
+mb-execution = { workspace = true }
+anyhow = { workspace = true }
+async-trait = "0.1"
+log = "0.4.22"
+chrono = { version = "0.4.38", features = ["serde"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["full", "test-util"] }
+
+[lib]
+name = "mb_backtest"
+path = "src/lib.rs"

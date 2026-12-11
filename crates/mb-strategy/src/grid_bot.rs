@@ -3,11 +3,11 @@
 //! Grid bot for trading in a sideways trend.
 //! Places buy and sell orders on a price grid.
 
-use crate::client::MarketDataService;
-use crate::config::{GridConfig, RiskManagementConfig};
-use crate::strategy::{GridExecutor, GridStrategy, TradingCalendar};
+use crate::{GridExecutor, GridStrategy, TradingCalendar};
 use anyhow::Result;
 use log::{error, info, warn};
+use mb_broker::client::MarketDataService;
+use mb_config::{GridConfig, RiskManagementConfig};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use t_invest_sdk::TInvestSdk;

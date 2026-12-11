@@ -2,6 +2,10 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
 
+pub mod strategy_params;
+
+pub use strategy_params::{IntervalConfig, MeanReversionConfig, MomentumConfig};
+
 /// Main trading bot configuration (extended)
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct TradingConfig {
@@ -189,15 +193,15 @@ pub struct StrategyParameters {
     pub multi_strategies: std::collections::HashMap<String, f64>,
     /// Indicator setup for the momentum strategy; absent = spec defaults.
     #[serde(default)]
-    pub momentum_config: Option<crate::strategy::momentum::MomentumConfig>,
+    pub momentum_config: Option<MomentumConfig>,
     /// Band/threshold setup for the mean-reversion strategy; absent = spec
     /// defaults.
     #[serde(default)]
-    pub mean_reversion_config: Option<crate::strategy::mean_reversion::MeanReversionConfig>,
+    pub mean_reversion_config: Option<MeanReversionConfig>,
     /// Schedule for the interval strategy (interval_seconds, action, quantity,
     /// order_type, instrument).
     #[serde(default)]
-    pub interval_config: Option<crate::strategy::interval::IntervalConfig>,
+    pub interval_config: Option<IntervalConfig>,
 }
 
 /// Multi-step research graph settings (defined in `mb-research`, re-exported

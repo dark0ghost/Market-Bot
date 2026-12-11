@@ -36,6 +36,24 @@
   — тонкие ре-экспорты, поэтому прежние пути `trader_bot::…` работают.
 - `langgraph`/`redis` переехали из `trader-bot` в `mb-research`.
 
+#### Вторая волна: `mb-config`, `mb-strategy`, `mb-api`, `mb-backtest`
+- `crates/mb-config` — вся схема конфигурации (`TradingConfig`, `AccountConfig`,
+  `StrategyParameters`, `GridConfig`, `AiConfig`, `RiskManagementConfig` re-export,
+  `PerplexicaConfig`/`ResearchGraphConfig`). Конфиги стратегий
+  (`MomentumConfig`, `MeanReversionConfig`, `IntervalConfig`) переехали сюда же,
+  чтобы разорвать цикл «config ↔ strategy»: стратегии импортируют их из
+  `mb-config`.
+- `crates/mb-strategy` — grid/interval/momentum/mean-reversion/multi/AI,
+  торговый календарь и реестр стратегий.
+- `crates/mb-api` — Axum-дашборд: статус/портфель/позиции/ордера/решения/анализ,
+  pause/resume, bearer-токен и CSRF-проверка, `AnalysisFeed`.
+- `crates/mb-backtest` — офлайн-воспроизведение свечей (`ReplayBroker`, `Costs`,
+  `run`, CSV I/O).
+- Зависимости `trader-bot`: убраны `axum`, `ta`, `futures`, `serde`, `async-trait`;
+  остались только рантайм-модули (`main`, `runtime`, `logging`, `error`) и
+  ре-экспорты. Финальный граф:
+  `mb-core → … → mb-config → mb-strategy → mb-api/mb-backtest → trader-bot`.
+
 #### План 08: чекпоинты без SQLite (безопасность зависимостей)
 - `langgraph` 0.2.5 с feature `sqlite` притягивает `sqlx` 0.8 →
   bundled `libsqlite3-sys` 0.30 (RUSTSEC-2026-0459) и `rsa` 0.9

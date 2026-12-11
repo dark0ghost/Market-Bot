@@ -10,9 +10,9 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::agent::TradingDecision;
-use crate::analysis::{FundamentalAnalysis, NewsSentiment, TechnicalAnalysis};
-use crate::core::MarketRegime;
+use mb_analysis::{FundamentalAnalysis, NewsSentiment, TechnicalAnalysis};
+use mb_core::MarketRegime;
+use mb_decision::agent::TradingDecision;
 
 /// Flat, serializable summary of the last analysis + decision for one ticker.
 #[derive(Debug, Clone, Serialize, PartialEq)]

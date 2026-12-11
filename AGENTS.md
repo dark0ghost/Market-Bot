@@ -56,19 +56,26 @@ ai-trade-bot/
 │   ├── mb-broker/               # T-Invest, Finam, MCP data feeds, mock, SDK clients
 │   ├── mb-research/             # ResearchAgent, LangGraph graph, reports, Redis store
 │   ├── mb-decision/             # TradingAgent, supervisor, calibration, ensemble
-│   └── mb-execution/            # Position manager/tracker, risk gate, TWAP/VWAP
+│   ├── mb-execution/            # Position manager/tracker, risk gate, TWAP/VWAP
+│   ├── mb-config/               # Config schema: accounts, instruments, strategies, risk
+│   ├── mb-strategy/             # Grid, interval, momentum, mean reversion, multi, AI
+│   ├── mb-api/                  # Axum dashboard + analysis feed
+│   └── mb-backtest/             # Offline candle replay (no-lookahead broker)
 ├── trader-bot/                  # Rust - bot binary and runtime wiring
 │   ├── src/
 │   │   ├── main.rs              # Entry point, wires everything
+│   │   ├── runtime/             # Account runner, broker setup, order sizing
+│   │   ├── logging/             # Polymorphic logging infrastructure
+│   │   ├── error.rs             # BotError
 │   │   ├── agent/               # Re-export shim -> mb-decision + mb-research
 │   │   ├── broker/              # Re-export shim -> mb-broker
 │   │   ├── provider/            # Re-export shim -> mb-decision / mb-execution
 │   │   ├── execution/           # Re-export shim -> mb-execution
 │   │   ├── client/              # Re-export shim -> mb-broker::client
-│   │   ├── strategy/            # Grid, Interval, Momentum, etc.
-│   │   ├── runtime/             # Account runner, broker setup, order sizing
-│   │   ├── config/              # Config loading
-│   │   └── api/                 # Axum dashboard
+│   │   ├── strategy/            # Re-export shim -> mb-strategy
+│   │   ├── config/              # Re-export shim -> mb-config
+│   │   ├── api/                 # Re-export shim -> mb-api
+│   │   └── backtest.rs          # Re-export shim -> mb-backtest
 │   └── config/account.json
 ├── training/
 │   ├── finbert_sft/             # FinBERT SFT pipeline (PyTorch -> ONNX)
@@ -179,9 +186,9 @@ cargo build --release -p trader-bot
 | Task | Command / Location |
 |------|--------------------|
 | Add a broker | Implement `Broker` trait in `crates/mb-broker/src/`, register in `lib.rs` and `mod.rs` |
-| Add a strategy | Implement `Strategy` trait, register in `trader-bot/src/strategy/registry.rs` |
+| Add a strategy | Implement `Strategy` trait, register in `crates/mb-strategy/src/registry.rs` |
 | Update ONNX model | Replace `models/finbert/model.onnx` (auto hot-reload) |
-| Add dashboard route | Add handler in `trader-bot/src/api/routes/` |
+| Add dashboard route | Add handler in `crates/mb-api/src/routes/` |
 | Run data collection | `python training/data_collection/collect.py --merge` |
 | Run training | `python training/finbert_sft/train.py` |
 | Export ONNX | `python training/finbert_sft/export_onnx.py` |

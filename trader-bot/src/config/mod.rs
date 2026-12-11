@@ -1,3 +1,3 @@
-pub mod data;
+//! Configuration schema — `mb-config` crate (re-exported for compatibility).
 
-pub use data::*;
+pub use mb_config::*;

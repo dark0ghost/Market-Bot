@@ -1,4 +1,4 @@
-use crate::config::GridConfig;
+use mb_config::GridConfig;
 use serde::{Deserialize, Serialize};
 
 /// Grid level
@@ -141,9 +141,9 @@ impl GridStrategy {
 }
 
 // ─── Strategy trait implementation ────────────────────────────────
-use crate::core::*;
 use anyhow::Result;
 use async_trait::async_trait;
+use mb_core::*;
 
 #[async_trait]
 impl Strategy for GridStrategy {
@@ -172,8 +172,8 @@ impl Strategy for GridStrategy {
 
         for level in levels {
             let action = match level.order_type {
-                OrderSide::Buy => crate::core::OrderAction::Buy,
-                OrderSide::Sell => crate::core::OrderAction::Sell,
+                OrderSide::Buy => mb_core::OrderAction::Buy,
+                OrderSide::Sell => mb_core::OrderAction::Sell,
             };
             signals.push(Signal {
                 ticker: instrument.to_string(),

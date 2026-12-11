@@ -73,6 +73,6 @@ AI стратегия использует LLM (Ollama/fin-expert) и rule-based
 
 ## Ссылки
 
-- `trader-bot/src/strategy/ai.rs` - реализация стратегии
+- `crates/mb-strategy/src/ai.rs` - реализация стратегии
 - `crates/mb-decision/src/agent/trading_agent.rs` - TradingAgent (логика решений)
 - `crates/mb-decision/src/agent/memory.rs` - DecisionMemory

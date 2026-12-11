@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
-use crate::core::{Broker, Signal, Strategy, StrategyKind};
 use anyhow::Result;
+use mb_core::{Broker, Signal, Strategy, StrategyKind};
 
 /// Thread-safe registry of trading strategies.
 pub struct StrategyRegistry {

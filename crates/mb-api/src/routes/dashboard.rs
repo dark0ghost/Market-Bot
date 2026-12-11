@@ -6,9 +6,9 @@ use serde::Serialize;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use crate::agent::DecisionRecord;
-use crate::api::{AppState, feed::AnalysisSnapshot, is_paused};
-use crate::core::{OrderResponse, PortfolioView};
+use crate::{AppState, feed::AnalysisSnapshot, is_paused};
+use mb_core::{OrderResponse, PortfolioView};
+use mb_decision::agent::DecisionRecord;
 
 #[derive(Serialize)]
 pub struct StatusResponse {
@@ -454,7 +454,7 @@ pub struct DecisionsQuery {
 /// `limit`. A memory whose lock is contended (an agent is writing) or poisoned
 /// is skipped — the caller still sees the rest.
 fn merge_decisions(
-    memories: &[Arc<std::sync::RwLock<crate::agent::DecisionMemory>>],
+    memories: &[Arc<std::sync::RwLock<mb_decision::agent::DecisionMemory>>],
     limit: usize,
 ) -> Vec<DecisionEntry> {
     let mut merged: Vec<DecisionEntry> = Vec::new();
@@ -538,7 +538,7 @@ mod tests {
             account_id: "1".to_string(),
             total_balance: price * qty as f64,
             available_balance: 0.0,
-            positions: vec![crate::core::PositionView {
+            positions: vec![mb_core::PositionView {
                 instrument: ticker.to_string(),
                 quantity: qty,
                 average_price: price,
@@ -557,12 +557,12 @@ mod tests {
             order_id: id.to_string(),
             client_order_id: None,
             instrument: ticker.to_string(),
-            action: crate::core::OrderAction::Buy,
+            action: mb_core::OrderAction::Buy,
             quantity: 10,
             filled_quantity: 0,
             price: Some(100.0),
             avg_fill_price: None,
-            status: crate::core::OrderStatus::New,
+            status: mb_core::OrderStatus::New,
             created_at: chrono::Utc::now(),
             message: String::new(),
             commission: 0.0,
@@ -614,7 +614,7 @@ mod tests {
     fn record(ts: u64, ticker: &str, conviction: f64) -> DecisionRecord {
         let mut r = DecisionRecord::new(
             ticker,
-            crate::agent::Action::Buy,
+            mb_decision::agent::Action::Buy,
             conviction,
             100.0,
             None,
@@ -627,12 +627,12 @@ mod tests {
 
     #[test]
     fn decisions_merge_newest_first_and_cap_at_limit() {
-        let m1 = Arc::new(std::sync::RwLock::new(crate::agent::DecisionMemory::new(
-            10,
-        )));
-        let m2 = Arc::new(std::sync::RwLock::new(crate::agent::DecisionMemory::new(
-            10,
-        )));
+        let m1 = Arc::new(std::sync::RwLock::new(
+            mb_decision::agent::DecisionMemory::new(10),
+        ));
+        let m2 = Arc::new(std::sync::RwLock::new(
+            mb_decision::agent::DecisionMemory::new(10),
+        ));
         m1.write().unwrap().push_in_memory(record(100, "SBER", 0.7));
         m2.write().unwrap().push_in_memory(record(200, "GAZP", 0.5));
         m2.write().unwrap().push_in_memory(record(150, "LKOH", 0.6));
@@ -651,9 +651,9 @@ mod tests {
 
     #[test]
     fn decisions_skip_empty_memories_and_survive_no_entries() {
-        let m1 = Arc::new(std::sync::RwLock::new(crate::agent::DecisionMemory::new(
-            10,
-        )));
+        let m1 = Arc::new(std::sync::RwLock::new(
+            mb_decision::agent::DecisionMemory::new(10),
+        ));
         let out = merge_decisions(&[m1], 50);
         assert!(out.is_empty());
         let out = merge_decisions(&[], 50);
