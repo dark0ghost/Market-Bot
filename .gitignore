@@ -48,3 +48,5 @@ training/data_collected/
 .vscode/
 
 /plans
+
+.claude
