@@ -1,4 +1,4 @@
-use crate::analysis::fundamental::{
+use crate::fundamental::{
     DividendMetrics, FundamentalAnalysis, FundamentalAnalyzer, FundamentalMetrics,
     IndustryAverages, ValuationMetrics,
 };

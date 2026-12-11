@@ -1,7 +1,8 @@
 #![allow(async_fn_in_trait)]
 
 pub mod agent;
-pub mod analysis;
+/// Analysis pipeline — `mb-analysis` crate.
+pub use mb_analysis as analysis;
 pub mod backtest;
 pub mod client;
 pub mod config;

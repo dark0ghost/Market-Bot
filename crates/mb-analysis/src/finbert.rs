@@ -1,6 +1,6 @@
 use super::news::Sentiment;
 use super::news_llm::{BatchSentimentResult, NewsItem, NewsSentimentAnalyzer};
-use crate::ml_inference::nlp::{FinBertInference, NlpResult};
+use mb_ml::nlp::{FinBertInference, NlpResult};
 use anyhow::Result;
 use async_trait::async_trait;
 use std::sync::Arc;
@@ -69,7 +69,7 @@ pub struct FinBertSentiment {
 
 impl FinBertSentiment {
     fn from_nlp_result(text: &str, result: NlpResult) -> Self {
-        let key_events = crate::analysis::key_events::extract_key_events(text);
+        let key_events = crate::key_events::extract_key_events(text);
         let sentiment_score = result.sentiment_score();
         Self {
             label: result.label,
@@ -80,8 +80,8 @@ impl FinBertSentiment {
         }
     }
 
-    pub fn to_sentiment(&self) -> crate::analysis::news::Sentiment {
-        crate::analysis::news::Sentiment::from_score(self.sentiment_score as f64)
+    pub fn to_sentiment(&self) -> crate::news::Sentiment {
+        crate::news::Sentiment::from_score(self.sentiment_score as f64)
     }
 }
 

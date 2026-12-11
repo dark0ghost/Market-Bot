@@ -1,3 +1,11 @@
+//! Analysis pipeline: technical indicators (`technical`), news fetching and
+//! LLM sentiment (`news`, `news_llm`), company fundamentals
+//! (`fundamental`, `fundamental_data`, `key_events`), market regime
+//! detection (`regime`) and the FinBERT sentiment service (`finbert`).
+//!
+//! Extracted from `trader-bot`; depends on `mb-core` (domain types),
+//! `mb-ml` (FinBERT ONNX inference) and `llm-pipeline` (LLM transport).
+
 pub mod finbert;
 pub mod fundamental;
 pub mod fundamental_data;
@@ -20,5 +28,3 @@ pub use technical::{
     BollingerValues, MacdValues, Recommendation, TechnicalAnalysis, TechnicalAnalyzer, Trend,
     VolumeAnalysis,
 };
-
-// Re-export for backward compatibility

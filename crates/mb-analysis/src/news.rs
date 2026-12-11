@@ -248,7 +248,7 @@ impl NewsAnalyzer {
             .map(|a| a.title.clone())
             .collect::<Vec<_>>()
             .join(" ");
-        Ok(crate::analysis::key_events::extract_key_events(&combined))
+        Ok(crate::key_events::extract_key_events(&combined))
     }
 }
 

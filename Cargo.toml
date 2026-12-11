@@ -6,6 +6,7 @@ members = [
     "crates/mb-core",
     "crates/mb-ml",
     "crates/mb-mcp",
+    "crates/mb-analysis",
 ]
 
 [workspace.package]
@@ -30,6 +31,7 @@ llm-pipeline = { path = "crates/llm-pipeline" }
 mb-core = { path = "crates/mb-core" }
 mb-ml = { path = "crates/mb-ml" }
 mb-mcp = { path = "crates/mb-mcp" }
+mb-analysis = { path = "crates/mb-analysis" }
 
 # ─── docs.rs metadata ────────────────────────────────────────────────
 [workspace.metadata.docs.rs]

@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-pub use crate::core::MarketRegime;
+pub use mb_core::MarketRegime;
 
 pub struct RegimeDetector {
     prices: VecDeque<f64>,

@@ -29,9 +29,6 @@ thiserror = "2.0"
 serde = { workspace = true }
 serde_json = { workspace = true }
 reqwest = { workspace = true, features = ["json"] }
-ta = "0.5.0"
-fin-primitives = { version = "4.0.1", default-features = false, features = ["indicators"] }
-rust_decimal = "1.42"
 chrono = { version = "0.4.38", features = ["serde"] }
 log = { version = "0.4.22", features = ["std"] }
 prost-types = "0.14.3"
@@ -43,14 +40,16 @@ axum = "0.7"
 # ─── LLM / Ollama ─────────────────────────────────────────────────────
 # Transport + reply parsing live in the dedicated crate (plan: выделить llm pipeline).
 llm-pipeline = { workspace = true }
+ta = "0.5.0"
+rust_decimal = "1.42"
 mb-core = { workspace = true }
 mb-ml = { workspace = true }
 mb-mcp = { workspace = true }
+mb-analysis = { workspace = true }
 
 # ─── New dependencies for refactored architecture ─────────────────────
 async-trait = "0.1"
 uuid = { version = "1", features = ["v4"] }
-quick-xml = "0.41"
 
 # ─── Research graph (plan 08, stage 1) ────────────────────────────────
 # Rust implementation of LangGraph: StateGraph + SQLite checkpoints for the

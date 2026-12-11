@@ -1,0 +1,31 @@
+[package]
+name = "mb-analysis"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+description = "Analysis pipeline: technical analysis, news fetching and LLM sentiment, fundamentals, market regime, FinBERT service"
+license.workspace = true
+publish = false
+
+[dependencies]
+mb-core = { workspace = true }
+mb-ml = { workspace = true }
+llm-pipeline = { workspace = true }
+ta = "0.5.0"
+fin-primitives = { version = "4.0.1", default-features = false, features = ["indicators"] }
+quick-xml = "0.41"
+rust_decimal = "1.42"
+t-invest-sdk = "0.18.0"
+reqwest = { workspace = true, features = ["json"] }
+chrono = { version = "0.4.38", features = ["serde"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+async-trait = "0.1"
+tokio = { workspace = true }
+log = "0.4.22"
+futures = "0.3"
+
+[lib]
+name = "mb_analysis"
+path = "src/lib.rs"
