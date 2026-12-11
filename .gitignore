@@ -47,11 +47,4 @@ training/data_collected/
 /training/finbert_sft/data_backup
 .vscode/
 
-# Local tool state / secrets (never commit)
-access_token.json
-dp.lock
-lock
-refresh.lock
-plugins/
-.nessy/
-graphify-out/
+/plans
