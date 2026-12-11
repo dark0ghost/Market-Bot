@@ -462,5 +462,3 @@ MIT License - см. файл [LICENSE](./LICENSE)
 ## 📧 Контакты
 
 Вопросы и предложения: создайте issue в репозитории.
-
-claude --resume 7c9b5c64-21c3-4fae-a6a7-fff78d0557b0
