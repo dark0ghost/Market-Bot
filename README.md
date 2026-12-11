@@ -50,7 +50,6 @@ ai-trade-bot/
 │   │   ├── main.rs         # Точка входа
 │   │   ├── core/           # Broker-agnostic types & traits
 │   │   ├── broker/         # Broker impls (Tinkoff, Mock, Finam)
-│   │   ├── datasource/     # Data sources (Tinkoff, Finam)
 │   │   ├── ml_inference/   # ONNX inference (FinBERT NLP, Time-Series)
 │   │   ├── strategy/       # Trading strategies (Grid, Interval, etc.)
 │   │   ├── execution/      # Order execution
@@ -463,3 +462,5 @@ MIT License - см. файл [LICENSE](./LICENSE)
 ## 📧 Контакты
 
 Вопросы и предложения: создайте issue в репозитории.
+
+claude --resume 7c9b5c64-21c3-4fae-a6a7-fff78d0557b0

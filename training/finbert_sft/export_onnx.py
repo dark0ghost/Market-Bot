@@ -1,4 +1,3 @@
-import yaml
 import logging
 import torch
 from pathlib import Path
@@ -7,8 +6,7 @@ from transformers import AutoModelForSequenceClassification, AutoTokenizer
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-with open("training/finbert_sft/config.yaml") as f:
-    CONFIG = yaml.safe_load(f)
+from settings import CONFIG
 
 OUTPUT_DIR = CONFIG["training"]["output_dir"]
 ONNX_PATH = CONFIG["onnx"]["output_path"]

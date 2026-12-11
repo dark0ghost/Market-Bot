@@ -178,7 +178,7 @@ Finam uses `@` as a separator in instrument identifiers (e.g., `SBER@TQBR`). The
 
 ## Mock Broker (Built-in Simulator)
 
-The `MockBroker` is an in-memory broker implementation for testing and backtesting. It requires **no API tokens, no network, and no external services**.
+The `MockBroker` is an in-memory broker implementation for testing and paper trading. It requires **no API tokens, no network, and no external services**.
 
 ### Usage
 
@@ -238,5 +238,10 @@ async fn test_strategy_with_mock() {
 | `RUST_LOG` | Logging level | `info`, `debug`, `warn` |
 | `LOG_FILE` | File log path | `/var/log/trader-bot.log` |
 | `LOG_WEBHOOK` | Network log webhook URL | `https://logs.example.com/ingest` |
-| `LOG_LEVEL` | Log level override | `debug` |
+| `LOG_LEVEL` | Log level override (wins over `RUST_LOG`) | `debug` |
+| `CONFIG_PATH` | Config file path (`--config` CLI arg wins) | `config/account.json` |
+| `DASHBOARD_TOKEN` | Bearer token required on `/api/*` (except `/api/health`); open the dashboard once as `/?token=...` | `openssl rand -hex 32` |
+| `OLLAMA_MODEL_NAME` | Ollama model name | `fin-expert` |
+
+The dashboard binds to `dashboard.host` (default `127.0.0.1`). Set `"host": "0.0.0.0"` only together with `DASHBOARD_TOKEN`; cross-site POSTs (Origin ≠ Host) are rejected either way.
 

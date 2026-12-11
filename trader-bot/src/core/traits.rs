@@ -2,7 +2,6 @@ use crate::core::types::*;
 use anyhow::Result;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 
 // ─── Broker Trait ────────────────────────────────────────────────────
 
@@ -11,15 +10,37 @@ pub trait Broker: Send + Sync {
     fn name(&self) -> &str;
     fn broker_kind(&self) -> BrokerKind;
 
+    /// Historical candles for `instrument`, going back `days` calendar days.
+    ///
+    /// The window is in days, not bars: callers that think in bars should convert
+    /// with [`CandleInterval::days_for_bars`].
     async fn candles(
         &self,
         instrument: &str,
         interval: CandleInterval,
-        count: u32,
+        days: u32,
     ) -> Result<Vec<Candle>>;
     async fn last_price(&self, instrument: &str) -> Result<f64>;
     async fn order_book(&self, instrument: &str, depth: u32) -> Result<OrderBook>;
-    async fn liquidity(&self, instrument: &str, depth: u32) -> Result<LiquidityInfo>;
+    /// Liquidity summary derived from the order book; brokers override only
+    /// when they have a cheaper source (Mock).
+    async fn liquidity(&self, instrument: &str, depth: u32) -> Result<LiquidityInfo> {
+        let ob = self.order_book(instrument, depth).await?;
+        let total_bid: f64 = ob.bids.iter().map(|l| l.price * l.volume).sum();
+        let total_ask: f64 = ob.asks.iter().map(|l| l.price * l.volume).sum();
+        let spread = ob.asks.first().map(|a| a.price).unwrap_or(0.0)
+            - ob.bids.first().map(|b| b.price).unwrap_or(0.0);
+        Ok(LiquidityInfo {
+            total_bid_volume: total_bid,
+            total_ask_volume: total_ask,
+            bid_ask_ratio: if total_ask > 0.0 {
+                total_bid / total_ask
+            } else {
+                1.0
+            },
+            spread: spread.max(0.0),
+        })
+    }
 
     async fn place_order(&self, request: OrderRequest) -> Result<OrderResponse>;
     /// Place a broker-side stop order (StopLoss / TakeProfit).
@@ -27,7 +48,10 @@ pub trait Broker: Send + Sync {
     /// Default impl returns an error - brokers that don't support native stop orders
     /// (e.g. Mock) opt out, and callers must keep an in-memory stop as a fallback.
     async fn place_stop_order(&self, _request: StopOrderRequest) -> Result<OrderResponse> {
-        Err(anyhow::anyhow!("broker {} does not support native stop orders", self.name()))
+        Err(anyhow::anyhow!(
+            "broker {} does not support native stop orders",
+            self.name()
+        ))
     }
     async fn cancel_order(&self, order_id: &str) -> Result<()>;
     async fn get_orders(&self, instrument: Option<&str>) -> Result<Vec<OrderResponse>>;
@@ -35,26 +59,25 @@ pub trait Broker: Send + Sync {
 
     async fn portfolio(&self) -> Result<PortfolioView>;
     async fn balance(&self) -> Result<f64>;
-    async fn position(&self, instrument: &str) -> Result<Option<PositionView>>;
+    /// Open position for `instrument` — a bare ticker, or a `TICKER@MIC` /
+    /// `TICKER_MIC` form, which is normalised with [`bare_ticker`].
+    ///
+    /// Answered from `portfolio()` by default, so a broker only has to fill
+    /// `PortfolioView.positions` with bare tickers. Brokers whose position rows
+    /// are keyed by uid (Tinkoff) or `TICKER@MIC` (Finam) must not override this
+    /// with a raw equality check — that is the bug that made it always return
+    /// `None` and sent Sells into value-sizing.
+    async fn position(&self, instrument: &str) -> Result<Option<PositionView>> {
+        let want = bare_ticker(instrument);
+        Ok(self
+            .portfolio()
+            .await?
+            .positions
+            .into_iter()
+            .find(|p| p.quantity != 0 && bare_ticker(&p.instrument).eq_ignore_ascii_case(want)))
+    }
 
     fn account_id(&self) -> &str;
-}
-
-// ─── DataSource Trait ────────────────────────────────────────────────
-
-#[async_trait]
-pub trait DataSource: Send + Sync {
-    fn name(&self) -> &str;
-    fn source_kind(&self) -> DataSourceKind;
-
-    async fn candles(
-        &self,
-        ticker: &str,
-        interval: CandleInterval,
-        days: u32,
-    ) -> Result<Vec<Candle>>;
-    async fn find_instrument(&self, query: &str) -> Result<Vec<InstrumentInfo>>;
-    async fn instruments(&self, kind: Option<InstrumentKind>) -> Result<Vec<InstrumentInfo>>;
 }
 
 // ─── Strategy Trait ──────────────────────────────────────────────────
@@ -89,54 +112,4 @@ impl MarketRegime {
             MarketRegime::Quiet => 0.9,
         }
     }
-}
-
-// ─── Optimizer Types ─────────────────────────────────────────────────
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ParamRange {
-    pub name: String,
-    pub min: f64,
-    pub max: f64,
-    pub step: f64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct OptimizerConfig {
-    pub param_ranges: Vec<ParamRange>,
-    pub metric: OptimizationMetric,
-    pub method: OptimizationMethod,
-    pub max_iterations: u32,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub enum OptimizationMetric {
-    SharpeRatio,
-    TotalReturn,
-    WinRate,
-    CalmarRatio,
-    ProfitFactor,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub enum OptimizationMethod {
-    GridSearch,
-    RandomSearch,
-}
-
-#[derive(Debug, Clone)]
-pub struct OptimizationTrial {
-    pub params: HashMap<String, f64>,
-    pub score: f64,
-    pub metrics: HashMap<String, f64>,
-}
-
-#[derive(Debug, Clone)]
-pub struct OptimizationReport {
-    pub strategy_name: String,
-    pub config: OptimizerConfig,
-    pub best_params: HashMap<String, f64>,
-    pub best_score: f64,
-    pub trials: Vec<OptimizationTrial>,
-    pub total_time_ms: u64,
 }

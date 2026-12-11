@@ -30,8 +30,6 @@ impl TechnicalPredictor {
     }
 
     pub async fn predict(&self, ctx: &PredictionContext) -> Result<Prediction> {
-        #[allow(unused_assignments)]
-        let mut action = Action::Hold;
         let mut conviction = 0.0;
         let mut features = HashMap::new();
         let mut rationale_parts = Vec::new();
@@ -120,7 +118,7 @@ impl TechnicalPredictor {
             rationale_parts.push(format!("trend={:?}", tech.trend));
         }
 
-        action = if conviction > 0.15 {
+        let action = if conviction > 0.15 {
             Action::Buy
         } else if conviction < -0.15 {
             Action::Sell
@@ -137,5 +135,146 @@ impl TechnicalPredictor {
             provider: "technical".to_string(),
             rationale: rationale_parts.join(", "),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analysis::{
+        BollingerValues, MacdValues, Recommendation, TechnicalAnalysis, Trend, VolumeAnalysis,
+    };
+    use chrono::Utc;
+
+    fn tech(rsi: Option<f64>, trend: Trend) -> TechnicalAnalysis {
+        TechnicalAnalysis {
+            ticker: "SBER".to_string(),
+            timestamp: Utc::now(),
+            current_price: 100.0,
+            trend,
+            rsi,
+            macd: None,
+            bollinger: None,
+            volume_analysis: VolumeAnalysis {
+                current_volume: 1000.0,
+                avg_volume: 1000.0,
+                volume_ratio: 1.0,
+                is_unusual: false,
+            },
+            support_levels: vec![],
+            resistance_levels: vec![],
+            recommendation: Recommendation::Hold,
+        }
+    }
+
+    fn ctx_with(tech: TechnicalAnalysis) -> PredictionContext {
+        let mut ctx = PredictionContext::new("SBER");
+        ctx.current_price = tech.current_price;
+        ctx.technical = Some(tech);
+        ctx
+    }
+
+    #[tokio::test]
+    async fn no_technical_data_holds_with_low_confidence() {
+        let ctx = PredictionContext::new("SBER");
+        let p = TechnicalPredictor::new().predict(&ctx).await.unwrap();
+        assert_eq!(p.action, Action::Hold);
+        assert_eq!(p.conviction, 0.0);
+    }
+
+    #[tokio::test]
+    async fn oversold_rsi_with_bullish_trend_signals_buy() {
+        let ctx = ctx_with(tech(Some(25.0), Trend::Bullish));
+        let p = TechnicalPredictor::new().predict(&ctx).await.unwrap();
+        assert_eq!(p.action, Action::Buy);
+        assert!(p.conviction > 0.15);
+    }
+
+    #[tokio::test]
+    async fn overbought_rsi_with_bearish_trend_signals_sell() {
+        let ctx = ctx_with(tech(Some(80.0), Trend::Bearish));
+        let p = TechnicalPredictor::new().predict(&ctx).await.unwrap();
+        assert_eq!(p.action, Action::Sell);
+        assert!(p.conviction < -0.15);
+    }
+
+    #[tokio::test]
+    async fn mid_range_rsi_with_sideways_trend_holds() {
+        let ctx = ctx_with(tech(Some(50.0), Trend::Sideways));
+        let p = TechnicalPredictor::new().predict(&ctx).await.unwrap();
+        assert_eq!(p.action, Action::Hold);
+    }
+
+    #[tokio::test]
+    async fn bullish_macd_crossover_pushes_conviction_up() {
+        let mut t = tech(None, Trend::Sideways);
+        t.macd = Some(MacdValues {
+            macd_line: 1.0,
+            signal_line: 0.5,
+            histogram: 0.5,
+        });
+        let p = TechnicalPredictor::new()
+            .predict(&ctx_with(t))
+            .await
+            .unwrap();
+        assert!(*p.features.get("macd_signal").unwrap() > 0.0);
+    }
+
+    #[tokio::test]
+    async fn price_at_lower_band_signals_a_bounce_buy() {
+        let mut t = tech(None, Trend::Sideways);
+        t.bollinger = Some(BollingerValues {
+            upper: 110.0,
+            middle: 100.0,
+            lower: 100.0,
+            bandwidth: 0.1,
+        });
+        let p = TechnicalPredictor::new()
+            .predict(&ctx_with(t))
+            .await
+            .unwrap();
+        assert!(*p.features.get("bb_signal").unwrap() > 0.0);
+    }
+
+    #[tokio::test]
+    async fn unusual_high_volume_adds_a_positive_signal() {
+        let mut t = tech(None, Trend::Sideways);
+        t.volume_analysis = VolumeAnalysis {
+            current_volume: 3000.0,
+            avg_volume: 1000.0,
+            volume_ratio: 3.0,
+            is_unusual: true,
+        };
+        let p = TechnicalPredictor::new()
+            .predict(&ctx_with(t))
+            .await
+            .unwrap();
+        assert!(*p.features.get("volume_signal").unwrap() > 0.0);
+    }
+
+    #[tokio::test]
+    async fn confidence_stays_within_bounds() {
+        // Every weighted component maxed out in the same direction: confidence
+        // must still clamp to 0.9, not exceed it.
+        let mut t = tech(Some(10.0), Trend::Bullish);
+        t.macd = Some(MacdValues {
+            macd_line: 1.0,
+            signal_line: 0.0,
+            histogram: 1.0,
+        });
+        t.bollinger = Some(BollingerValues {
+            upper: 110.0,
+            middle: 100.0,
+            lower: 100.0,
+            bandwidth: 0.1,
+        });
+        t.volume_analysis.is_unusual = true;
+        t.volume_analysis.volume_ratio = 5.0;
+        let p = TechnicalPredictor::new()
+            .predict(&ctx_with(t))
+            .await
+            .unwrap();
+        assert!(p.confidence <= 0.9);
+        assert_eq!(p.action, Action::Buy);
     }
 }

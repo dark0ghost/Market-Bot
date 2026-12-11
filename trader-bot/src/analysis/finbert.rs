@@ -16,6 +16,12 @@ impl FinBertSentimentService {
         Ok(Self { inference })
     }
 
+    /// Shared ONNX session, for consumers that predict directly
+    /// (e.g. the supervisor ensemble's FinBertPredictor).
+    pub fn inference(&self) -> Arc<FinBertInference> {
+        self.inference.clone()
+    }
+
     pub async fn analyze(&self, text: &str) -> Result<FinBertSentiment> {
         let result = tokio::task::spawn_blocking({
             let inference = self.inference.clone();
@@ -38,9 +44,12 @@ impl FinBertSentimentService {
                 let text = t.clone();
                 async move {
                     let text_for_events = text.clone();
-                    let result = tokio::task::spawn_blocking(move || inference.predict(&text))
-                        .await??;
-                    Ok::<_, anyhow::Error>(FinBertSentiment::from_nlp_result(&text_for_events, result))
+                    let result =
+                        tokio::task::spawn_blocking(move || inference.predict(&text)).await??;
+                    Ok::<_, anyhow::Error>(FinBertSentiment::from_nlp_result(
+                        &text_for_events,
+                        result,
+                    ))
                 }
             })
             .collect();
@@ -147,5 +156,3 @@ impl NewsSentimentAnalyzer for FinBertSentimentService {
         })
     }
 }
-
-

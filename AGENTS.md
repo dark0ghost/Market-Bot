@@ -8,7 +8,6 @@ flowchart TB
         AG[Agent Core]
         AG -->|reads| CLAUDE[CLAUDE.md]
         AG -->|reads| AGENTS[AGENTS.md]
-        AG -->|calls| SKILLS[skills/trade-api/]
     end
 
     subgraph TradeBotSubAgents["Trading Sub-Agents (in-process Rust)"]
@@ -22,11 +21,10 @@ flowchart TB
 
     subgraph ML_Inference["ML Inference"]
         FINBERT[FinBERT ONNX<br/>Sentiment NLP]
-        TS[Time-Series ONNX<br/>Price prediction]
     end
 
     subgraph Skills["Skills / Plugins"]
-        FINAM_SKILL[finam-skill<br/>trade-api]
+        FINAM_SKILL[finam-skill<br/>external plugin]
         PERPLEXICA[Perplexica<br/>Context search]
         OLLAMA[Ollama<br/>LLM analysis]
     end
@@ -43,9 +41,9 @@ The system is structured as a multi-agent architecture with three layers:
 
 - **IDE AI Agent** (Claude Code / Cursor / Codex) orchestrates development tasks via skill plugins
 - **Trading Sub-Agents** (in-process Rust) form the runtime decision pipeline: AnalystAgent collects signals, SupervisorAgent validates risk, TradingAgent executes decisions
-- **ML Inference** runs ONNX models (FinBERT for sentiment, time-series for price prediction) loaded in-process with hot-reload support
+- **ML Inference** runs the FinBERT ONNX sentiment model in-process with hot-reload support
 
-Data flow: `WS OrderBook -> features -> ONNX FinBERT -> Decision Engine -> Risk -> Execution`
+Data flow: `Candles + OrderBook -> indicators + FinBERT news sentiment -> Decision Engine -> Risk -> Execution`
 
 ```
 ai-trade-bot/
@@ -55,21 +53,18 @@ ai-trade-bot/
 │   │   ├── core/                # Broker-agnostic types & traits
 │   │   ├── agent/               # TradingAgent, SupervisorAgent, AnalystAgent, RiskAgent
 │   │   ├── broker/              # Tinkoff, Mock, Finam implementations
-│   │   ├── datasource/          # Tinkoff, Finam data sources
 │   │   ├── ml_inference/        # ONNX (FinBERT NLP) with hot-reload
 │   │   ├── strategy/            # Grid, Interval, Momentum, etc.
 │   │   ├── execution/           # Order management
 │   │   ├── config/              # Config loading
 │   │   └── api/                 # Axum dashboard
 │   └── config/account.json
-├── mcp-client/                  # LLM integration (Ollama)
 ├── training/
 │   ├── finbert_sft/             # FinBERT SFT pipeline (PyTorch -> ONNX)
 │   ├── data_collection/         # RSS + Perplexica -> Ollama labeling
 │   └── pipeline.sh              # Full end-to-end training pipeline
 ├── models/finbert/              # ONNX artifacts (model.onnx, tokenizer.json)
 ├── scripts/download_model.sh    # Download pre-trained model from HF Hub
-└── skills/trade-api/            # IDE skill: analyze, scan, backtest, train
 ```
 
 ## Project Setup
@@ -89,7 +84,6 @@ cd ai-trade-bot
 
 # Build the Rust workspace
 cargo build -p trader-bot
-cargo build -p mcp-client
 ```
 
 ### Python Dependencies (Training)
@@ -133,7 +127,6 @@ cargo build
 
 # Build specific crate
 cargo build -p trader-bot
-cargo build -p mcp-client
 ```
 
 ### Test
@@ -176,7 +169,6 @@ cargo build --release -p trader-bot
 |------|--------------------|
 | Add a broker | Implement `Broker` trait in `trader-bot/src/broker/`, register in mod.rs |
 | Add a strategy | Implement `Strategy` trait, register in `trader-bot/src/strategy/registry.rs` |
-| Add a data source | Implement `DataSource` trait in `trader-bot/src/datasource/` |
 | Update ONNX model | Replace `models/finbert/model.onnx` (auto hot-reload) |
 | Add dashboard route | Add handler in `trader-bot/src/api/routes/` |
 | Run data collection | `python training/data_collection/collect.py --merge` |
@@ -184,29 +176,6 @@ cargo build --release -p trader-bot
 | Export ONNX | `python training/finbert_sft/export_onnx.py` |
 
 ## Available Skills
-
-### trade-api (built-in)
-
-**Location:** `skills/trade-api/SKILL.md`
-
-Commands available to IDE agents:
-
-| Command | Description |
-|---------|-------------|
-| `analyze` | Deep portfolio analysis with FinBERT sentiment |
-| `scan` | Market scanner - find instruments by volatility/volume/momentum |
-| `backtest` | Run strategy backtest with parameter ranges |
-| `train` | Run FinBERT SFT training pipeline |
-
-```bash
-# In Claude Code:
-/ai-trade-bot:scan
-# Find MOEX stocks with volume >500M and growth >5% over the last week
-
-# In Cursor:
-/ai-trade-bot:analyze
-# Analyze portfolio, show risks
-```
 
 ### finam-skill (external)
 

@@ -3,13 +3,11 @@ import zipfile
 import requests
 from datasets import DatasetDict, Dataset, concatenate_datasets
 from transformers import AutoTokenizer
-import yaml
 import pandas as pd
 from pathlib import Path
 from typing import Dict, Optional
 
-with open("training/finbert_sft/config.yaml") as f:
-    CONFIG = yaml.safe_load(f)
+from settings import CONFIG, HERE, ROOT
 
 MODEL_NAME = CONFIG["model"]["name"]
 MAX_LENGTH = CONFIG["model"]["max_length"]
@@ -28,7 +26,7 @@ CONFIG_TO_FILE = {
 
 
 def load_local_parquet() -> DatasetDict | None:
-    data_dir = Path("training/finbert_sft/data")
+    data_dir = HERE / "data"
     train_path = data_dir / "train.parquet"
     test_path = data_dir / "test.parquet"
     if not train_path.exists() or not test_path.exists():
@@ -85,7 +83,7 @@ def load_financial_phrasebank() -> DatasetDict:
 
 
 def load_collected_data() -> DatasetDict:
-    data_dir = Path("training/data_collected")
+    data_dir = ROOT / "training" / "data_collected"
     if not data_dir.exists():
         return None
 

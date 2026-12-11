@@ -13,14 +13,38 @@ pub struct TradingConfig {
     pub llm_config: Option<LlmConfig>,
     pub dashboard: Option<DashboardConfig>,
 
-    /// List of additional data sources
-    pub data_sources: Option<Vec<DataSourceConfig>>,
-
-    /// Optimizer settings
-    pub optimizer: Option<OptimizerSection>,
-
     /// Sandbox settings (only used when mode = sandbox)
     pub sandbox: Option<SandboxConfig>,
+
+    /// Perplexica research settings (used when ai_config.use_perplexica = true)
+    #[serde(default)]
+    pub perplexica: Option<PerplexicaConfig>,
+}
+
+/// Perplexica search settings
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct PerplexicaConfig {
+    #[serde(default = "default_perplexica_url")]
+    pub url: String,
+    pub chat_model: crate::mcp::perplexica::ModelConfig,
+    pub embedding_model: crate::mcp::perplexica::ModelConfig,
+    /// How long a research result stays fresh, in minutes
+    #[serde(default = "default_perplexica_ttl_minutes")]
+    pub ttl_minutes: u64,
+    /// Reach Perplexica through its MCP stdio server instead of REST.
+    ///
+    /// Off by default: REST works and the MCP path adds a child process. Turn
+    /// it on when an external MCP agent has to reach Perplexica too.
+    #[serde(default)]
+    pub use_mcp: bool,
+}
+
+fn default_perplexica_url() -> String {
+    "http://localhost:3000".to_string()
+}
+
+const fn default_perplexica_ttl_minutes() -> u64 {
+    15
 }
 
 /// API credentials
@@ -91,14 +115,16 @@ pub struct StrategyConfig {
 #[serde(rename_all = "lowercase")]
 pub enum StrategyType {
     Interval,
-    Momentum,
-    MeanReversion,
     Grid,
+    Momentum,
+    /// `rename_all = "lowercase"` gives "meanreversion"; accept the snake_case
+    /// name too. Unknown names fail to load instead of trading something else.
+    #[serde(alias = "mean_reversion")]
+    MeanReversion,
     Ai,
-    PairsTrading,
-    StatisticalArbitrage,
-    #[serde(other)]
-    Custom,
+    /// Several rule-based strategies vote; `SignalAggregator` picks the winner.
+    /// Needs `multi_strategies` (defaults to momentum + mean_reversion + interval).
+    Multi,
 }
 
 /// AI strategy configuration
@@ -119,6 +145,23 @@ pub struct AiConfig {
     /// Path to decision memory JSON file (dual persistence: RAM + flash)
     #[serde(default)]
     pub memory_path: Option<String>,
+    /// Enrich the LLM prompt with Perplexica market research
+    #[serde(default)]
+    pub use_perplexica: bool,
+    /// Who makes the final call: the single LLM agent or the supervisor ensemble
+    #[serde(default)]
+    pub decision_mode: DecisionMode,
+}
+
+/// Which decision pipeline the AI strategy runs
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DecisionMode {
+    /// TradingAgent asks the LLM directly (rule-based fallback on error)
+    #[default]
+    Agent,
+    /// SupervisorAgent: predictor ensemble votes, RiskAgent vetoes
+    Supervisor,
 }
 
 fn default_ai_use_llm() -> bool {
@@ -141,6 +184,8 @@ impl Default for AiConfig {
             min_confidence: default_ai_min_confidence(),
             force_regime: None,
             memory_path: None,
+            use_perplexica: false,
+            decision_mode: DecisionMode::Agent,
         }
     }
 }
@@ -155,9 +200,12 @@ pub struct StrategyParameters {
     #[serde(default)]
     pub grid_config: Option<GridConfig>,
     #[serde(default)]
-    pub pairs_config: Option<PairConfig>,
-    #[serde(default)]
     pub ai_config: Option<AiConfig>,
+    /// Weights for `StrategyType::Multi`, keyed by strategy name
+    /// (`momentum` / `mean_reversion` / `interval`). Unlisted strategies vote
+    /// with weight 1.0; empty means all default strategies vote equally.
+    #[serde(default)]
+    pub multi_strategies: std::collections::HashMap<String, f64>,
 }
 
 /// Grid strategy configuration
@@ -175,16 +223,6 @@ const fn default_grid_ratio() -> f64 {
     0.5
 }
 
-/// Pairs trading configuration
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct PairConfig {
-    pub pair_ticker: String,
-    pub pair_figi: String,
-    pub entry_zscore: f64,
-    pub exit_zscore: f64,
-    pub lookback_period: u32,
-}
-
 /// Risk management
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct RiskManagementConfig {
@@ -193,6 +231,14 @@ pub struct RiskManagementConfig {
     pub stop_loss_pct: f64,
     pub max_open_positions: u32,
     pub min_balance_reserve: f64,
+}
+
+impl RiskManagementConfig {
+    /// `(stop_loss, take_profit)` as fractions of the price (3.0% → 0.03): the
+    /// config holds percents, price math needs fractions.
+    pub fn sl_tp_fractions(&self) -> (f64, f64) {
+        (self.stop_loss_pct / 100.0, self.take_profit_pct / 100.0)
+    }
 }
 
 /// Working mode
@@ -227,8 +273,6 @@ pub struct LlmConfig {
     pub model: String,
     pub host: String,
     pub port: u16,
-    pub temperature: f32,
-    pub context_window: u32,
 }
 
 /// Dashboard configuration
@@ -238,6 +282,14 @@ pub struct DashboardConfig {
     pub port: u16,
     #[serde(default = "default_dashboard_enabled")]
     pub enabled: bool,
+    /// Bind address. Loopback by default: the API has no auth and exposes
+    /// balances plus pause/resume. Set "0.0.0.0" only behind a reverse proxy.
+    #[serde(default = "default_dashboard_host")]
+    pub host: String,
+}
+
+fn default_dashboard_host() -> String {
+    "127.0.0.1".to_string()
 }
 
 const fn default_dashboard_port() -> u16 {
@@ -248,29 +300,82 @@ const fn default_dashboard_enabled() -> bool {
     true
 }
 
-/// External data source configuration
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct DataSourceConfig {
-    pub name: String,
-    pub source_type: String,
-    pub api_key: Option<String>,
-    pub base_url: Option<String>,
-}
-
-/// Optimizer settings
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct OptimizerSection {
-    pub enabled: bool,
-    pub method: String,
-    pub metric: String,
-    pub max_iterations: u32,
-}
-
 impl TradingConfig {
     pub fn load(path: &str) -> Result<Self> {
         let content = fs::read_to_string(path)?;
         let config: TradingConfig = serde_json::from_str(&content)?;
+        config.validate()?;
         Ok(config)
+    }
+
+    /// Reject configs that deserialize but would trade wrong: a fraction given as
+    /// a percent, an inverted grid, a zero interval. All problems are reported at
+    /// once so the operator fixes the file in one pass.
+    ///
+    /// Units: `max_position_pct` is a fraction of the balance (0.15 = 15%);
+    /// `stop_loss_pct` / `take_profit_pct` / `max_loss_pct` are percents (3.0 = 3%).
+    pub fn validate(&self) -> Result<()> {
+        let mut errors = Vec::new();
+        for (i, acc) in self.accounts.iter().enumerate() {
+            let name = acc
+                .account_id
+                .clone()
+                .unwrap_or_else(|| format!("accounts[{i}]"));
+            let p = &acc.strategy.parameters;
+            if p.check_interval == 0 {
+                errors.push(format!("{name}: check_interval must be > 0"));
+            }
+            if let Some(ai) = &p.ai_config
+                && !(0.0..=1.0).contains(&ai.min_confidence)
+            {
+                errors.push(format!(
+                    "{name}: min_confidence {} must be within 0..=1",
+                    ai.min_confidence
+                ));
+            }
+            match (&acc.strategy.strategy, &p.grid_config) {
+                (StrategyType::Grid, None) => {
+                    errors.push(format!("{name}: grid strategy needs grid_config"))
+                }
+                (_, Some(g)) if g.lower_price >= g.upper_price => errors.push(format!(
+                    "{name}: grid lower_price {} must be below upper_price {}",
+                    g.lower_price, g.upper_price
+                )),
+                (_, Some(g)) if g.grid_levels < 2 => {
+                    errors.push(format!("{name}: grid_levels must be >= 2"))
+                }
+                _ => {}
+            }
+            for inst in &acc.instruments {
+                if !(inst.max_position_pct > 0.0 && inst.max_position_pct <= 1.0) {
+                    errors.push(format!(
+                        "{name}/{}: max_position_pct {} is a fraction of the balance (0.15 = 15%), must be within (0, 1]",
+                        inst.ticker, inst.max_position_pct
+                    ));
+                }
+            }
+            if let Some(r) = &acc.risk_management {
+                for (field, v) in [
+                    ("stop_loss_pct", r.stop_loss_pct),
+                    ("take_profit_pct", r.take_profit_pct),
+                    ("max_loss_pct", r.max_loss_pct),
+                ] {
+                    if !(v > 0.0 && v < 100.0) {
+                        errors.push(format!(
+                            "{name}: {field} {v} is a percent (3.0 = 3%), must be within (0, 100)"
+                        ));
+                    }
+                }
+                if r.min_balance_reserve < 0.0 {
+                    errors.push(format!("{name}: min_balance_reserve must be >= 0"));
+                }
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            anyhow::bail!("invalid config:\n  - {}", errors.join("\n  - "))
+        }
     }
 
     pub fn load_default() -> Result<Self> {
@@ -301,12 +406,20 @@ fn config_arg_from_args<I>(args: I) -> Option<String>
 where
     I: IntoIterator<Item = String>,
 {
+    flag_value(args, "--config")
+}
+
+/// Value of `<flag> <value>` or `<flag>=<value>` in `args`, first match wins.
+pub fn flag_value<I>(args: I, flag: &str) -> Option<String>
+where
+    I: IntoIterator<Item = String>,
+{
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
-        if let Some(value) = arg.strip_prefix("--config=") {
+        if let Some(value) = arg.strip_prefix(flag).and_then(|v| v.strip_prefix('=')) {
             return Some(value.to_string());
         }
-        if arg == "--config" {
+        if arg == flag {
             return iter.next();
         }
     }
@@ -357,8 +470,83 @@ pub fn resolve_config_path() -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn strategy_type_rejects_unknown_and_accepts_snake_case() {
+        let mr: StrategyType = serde_json::from_str("\"mean_reversion\"").unwrap();
+        assert_eq!(mr, StrategyType::MeanReversion);
+        assert!(serde_json::from_str::<StrategyType>("\"gates\"").is_err());
+    }
+
     use super::*;
 
+    fn example() -> TradingConfig {
+        serde_json::from_str(include_str!("../../../example/config/account.example.json"))
+            .expect("example config parses")
+    }
+
+    #[test]
+    fn example_config_is_valid() {
+        example().validate().expect("shipped example must validate");
+    }
+
+    #[test]
+    fn validate_reports_every_unit_and_range_mistake() {
+        let mut cfg = example();
+        let acc = &mut cfg.accounts[0];
+        acc.strategy.parameters.check_interval = 0;
+        acc.instruments[0].max_position_pct = 15.0; // percent where a fraction belongs
+        if let Some(r) = acc.risk_management.as_mut() {
+            r.stop_loss_pct = 0.03; // fine, a 0.03% stop is legal…
+            r.max_loss_pct = 500.0; // …but 500% is not
+        }
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("check_interval"), "{err}");
+        assert!(err.contains("max_position_pct"), "{err}");
+        assert!(err.contains("max_loss_pct"), "{err}");
+        assert!(!err.contains("stop_loss_pct"), "{err}");
+    }
+
+    #[test]
+    fn grid_without_config_or_with_inverted_range_is_rejected() {
+        let mut cfg = example();
+        cfg.accounts[0].strategy.strategy = StrategyType::Grid;
+        cfg.accounts[0].strategy.parameters.grid_config = None;
+        assert!(
+            cfg.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("grid_config")
+        );
+
+        cfg.accounts[0].strategy.parameters.grid_config = Some(GridConfig {
+            lower_price: 300.0,
+            upper_price: 250.0,
+            grid_levels: 10,
+            order_size: 1,
+            grid_ratio: 0.5,
+        });
+        assert!(
+            cfg.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("lower_price")
+        );
+    }
+
+    #[test]
+    fn min_confidence_above_one_is_rejected() {
+        let mut cfg = example();
+        let Some(ai) = cfg.accounts[0].strategy.parameters.ai_config.as_mut() else {
+            panic!("example account 0 has ai_config");
+        };
+        ai.min_confidence = 60.0;
+        assert!(
+            cfg.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("min_confidence")
+        );
+    }
     #[test]
     fn cli_arg_wins_over_env_and_candidates() {
         let path = pick_config_path(

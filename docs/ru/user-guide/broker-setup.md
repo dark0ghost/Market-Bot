@@ -238,5 +238,10 @@ async fn test_strategy_with_mock() {
 | `RUST_LOG` | Уровень логирования | `info`, `debug`, `warn` |
 | `LOG_FILE` | Путь к файлу лога | `/var/log/trader-bot.log` |
 | `LOG_WEBHOOK` | URL вебхука для логов | `https://logs.example.com/ingest` |
-| `LOG_LEVEL` | Переопределение уровня лога | `debug` |
+| `LOG_LEVEL` | Переопределение уровня лога (приоритетнее `RUST_LOG`) | `debug` |
+| `CONFIG_PATH` | Путь к конфигу (аргумент `--config` приоритетнее) | `config/account.json` |
+| `DASHBOARD_TOKEN` | Bearer-токен для `/api/*` (кроме `/api/health`); дашборд один раз открыть как `/?token=...` | `openssl rand -hex 32` |
+| `OLLAMA_MODEL_NAME` | Имя модели Ollama | `fin-expert` |
+
+Дашборд слушает `dashboard.host` (по умолчанию `127.0.0.1`). `"host": "0.0.0.0"` задавайте только вместе с `DASHBOARD_TOKEN`; кросс-сайтовые POST (Origin ≠ Host) отклоняются в любом случае.
 

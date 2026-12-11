@@ -27,7 +27,7 @@ ls -la
 ### 3. Пуш в репозиторий
 
 ```bash
-git add .
+git add docs mkdocs.yml
 git commit -m "Add documentation with GitLab Pages support"
 git push origin main
 ```

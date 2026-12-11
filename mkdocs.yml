@@ -89,7 +89,6 @@ nav:
   - Strategies:
     - "Grid Bot": strategies/grid-bot.md
     - "AI Strategy": strategies/ai-strategy.md
-    - "Gates Strategy": strategies/gates-strategy.md
   - Developer Guide:
     - "API Documentation": developer-guide/api.md
 

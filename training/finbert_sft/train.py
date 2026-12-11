@@ -1,5 +1,4 @@
 import torch
-import yaml
 import logging
 from transformers import (
     TrainingArguments,
@@ -12,8 +11,7 @@ from model import load_model, load_tokenizer, save_model_and_tokenizer
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-with open("training/finbert_sft/config.yaml") as f:
-    CONFIG = yaml.safe_load(f)
+from settings import CONFIG
 
 
 def compute_metrics(eval_pred):

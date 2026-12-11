@@ -37,7 +37,7 @@ HERE = Path(__file__).parent
 with open(HERE / "config.yaml") as f:
     CONFIG = yaml.safe_load(f)
 
-OUTPUT_DIR = Path(CONFIG["output"]["dir"])
+OUTPUT_DIR = (HERE / CONFIG["output"]["dir"]).resolve()
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
 # ─── Data Schema ──────────────────────────────────────────────────────

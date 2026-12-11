@@ -19,8 +19,7 @@ ai-trade-bot/
 │   │   ├── main.rs                 # Точка входа
 │   │   ├── core/                   # Broker-agnostic types & traits
 │   │   ├── broker/                 # Broker impls (Tinkoff, Mock, Finam)
-│   │   ├── datasource/             # Data sources (Tinkoff, Finam)
-│   │   ├── ml_inference/           # ONNX inference (FinBERT NLP, TS)
+│   │   ├── ml_inference/           # ONNX inference (FinBERT NLP)
 │   │   ├── strategy/               # Trading strategies
 │   │   ├── execution/              # Order execution
 │   │   ├── client/                 # API clients (market data, portfolio)
@@ -31,7 +30,6 @@ ai-trade-bot/
 │   └── finbert_sft/                # FinBERT SFT (PyTorch → ONNX)
 ├── models/                         # ONNX model artifacts
 │   └── finbert/                    # FinBERT model.onnx
-├── mcp-client/                     # MCP client for LLM (Ollama)
 ├── ollama/                         # Docker container with Ollama + fin-expert
 ├── docs/                           # Документация MkDocs
 │   ├── index.md                    # Главная страница
@@ -115,7 +113,7 @@ ls site/
 
 ```bash
 # Пуш в репозиторий
-git add .
+git add docs mkdocs.yml
 git commit -m "Add documentation"
 git push origin main
 

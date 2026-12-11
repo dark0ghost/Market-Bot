@@ -27,8 +27,15 @@
             "check_news": true,
             "technical_analysis": true,
             "fundamental_analysis": false,
-            "news_sources": ["tinkoff", "investing"],
-            "technical_indicators": ["rsi", "macd", "bollinger"],
+            "news_sources": [
+              "tinkoff",
+              "investing"
+            ],
+            "technical_indicators": [
+              "rsi",
+              "macd",
+              "bollinger"
+            ],
             "fundamental_metrics": []
           }
         }
@@ -41,13 +48,64 @@
           "quantity_limit": 100,
           "check_interval": 300,
           "grid_config": null,
-          "pairs_config": null,
           "ai_config": {
             "use_llm": true,
             "use_finbert": false,
             "min_confidence": 0.6,
             "force_regime": null,
-            "memory_path": "data/memory.json"
+            "memory_path": "data/memory.json",
+            "use_perplexica": false,
+            "decision_mode": "agent"
+          }
+        }
+      },
+      "risk_management": {
+        "max_loss_pct": 5.0,
+        "take_profit_pct": 10.0,
+        "stop_loss_pct": 3.0,
+        "max_open_positions": 3,
+        "min_balance_reserve": 1000.0
+      }
+    },
+    {
+      "account_id": "YOUR_FINAM_ACCOUNT_ID",
+      "broker": "finam",
+      "instruments": [
+        {
+          "figi": "SBER_MISX",
+          "ticker": "SBER",
+          "name": "Сбербанк",
+          "enabled": false,
+          "max_position_pct": 0.15,
+          "analysis_config": {
+            "check_news": false,
+            "technical_analysis": true,
+            "fundamental_analysis": false,
+            "news_sources": [],
+            "technical_indicators": [
+              "rsi",
+              "macd"
+            ],
+            "fundamental_metrics": []
+          }
+        }
+      ],
+      "strategy": {
+        "strategy": "ai",
+        "parameters": {
+          "interval_size": "5m",
+          "days_back_to_consider": 30,
+          "quantity_limit": 100,
+          "check_interval": 300,
+          "grid_config": null,
+          "ai_config": {
+            "use_llm": false,
+            "use_finbert": false,
+            "min_confidence": 0.6,
+            "force_regime": null,
+            "memory_path": "data/memory_finam.json",
+            "use_perplexica": false,
+            "decision_mode": "agent"
           }
         }
       },
@@ -64,6 +122,19 @@
     "model": "fin-expert",
     "host": "http://localhost",
     "port": 11434
+  },
+  "perplexica": {
+    "url": "http://localhost:3000",
+    "chat_model": {
+      "provider_id": "ollama",
+      "key": "fin-expert"
+    },
+    "embedding_model": {
+      "provider_id": "ollama",
+      "key": "nomic-embed-text"
+    },
+    "ttl_minutes": 15,
+    "use_mcp": false
   },
   "dashboard": {
     "enabled": true,

@@ -123,20 +123,12 @@ Respond in JSON format:
 
     /// Parse response for a single news item
     fn parse_sentiment_response(&self, content: &str) -> Result<NewsSentimentResult> {
-        // Find JSON in response
-        let json_start = content.find('{').unwrap_or(0);
-        let json_end = content.rfind('}').unwrap_or(content.len());
-        let json_str = &content[json_start..=json_end];
+        let parsed = parse_json_reply(content)?;
 
-        let parsed: serde_json::Value =
-            serde_json::from_str(json_str).unwrap_or_else(|_| serde_json::json!({}));
-
-        let sentiment_str = parsed["sentiment"].as_str().unwrap_or("Neutral");
-        let sentiment = match sentiment_str {
-            "Positive" => Sentiment::Positive,
-            "Negative" => Sentiment::Negative,
-            _ => Sentiment::Neutral,
-        };
+        let sentiment = parsed["sentiment"]
+            .as_str()
+            .map(sentiment_from_label)
+            .unwrap_or(Sentiment::Neutral);
 
         let score = parsed["sentiment_score"].as_f64().unwrap_or(0.0);
         let confidence = parsed["confidence"].as_f64().unwrap_or(0.5);
@@ -162,20 +154,12 @@ Respond in JSON format:
 
     /// Parse response for a batch of news items
     fn parse_batch_response(&self, content: &str) -> Result<BatchSentimentResult> {
-        // Find JSON in response
-        let json_start = content.find('{').unwrap_or(0);
-        let json_end = content.rfind('}').unwrap_or(content.len());
-        let json_str = &content[json_start..=json_end];
+        let parsed = parse_json_reply(content)?;
 
-        let parsed: serde_json::Value =
-            serde_json::from_str(json_str).unwrap_or_else(|_| serde_json::json!({}));
-
-        let sentiment_str = parsed["overall_sentiment"].as_str().unwrap_or("Neutral");
-        let overall_sentiment = match sentiment_str {
-            "Positive" => Sentiment::Positive,
-            "Negative" => Sentiment::Negative,
-            _ => Sentiment::Neutral,
-        };
+        let overall_sentiment = parsed["overall_sentiment"]
+            .as_str()
+            .map(sentiment_from_label)
+            .unwrap_or(Sentiment::Neutral);
 
         let score = parsed["sentiment_score"].as_f64().unwrap_or(0.0);
         let confidence = parsed["confidence"].as_f64().unwrap_or(0.5);
@@ -233,6 +217,39 @@ impl NewsSentimentAnalyzer for NewsLlmService {
     }
 }
 
+/// Parse a JSON object out of an LLM reply, or `Err` when there is none.
+///
+/// A junk reply used to degrade to an all-defaults object, which is
+/// indistinguishable from a genuine "Neutral / 0.0 / confidence 0.5" verdict —
+/// the callers then fed a fake neutral signal into the decision. Failing here
+/// lets each caller decide (the batch path keeps neutral on `Err`).
+fn parse_json_reply(content: &str) -> Result<serde_json::Value> {
+    let json = crate::mcp::llm_provider::extract_json_block(content)
+        .map_err(|e| anyhow::anyhow!("LLM sentiment reply has no JSON block ({e}): {content:?}"))?;
+    let parsed: serde_json::Value = serde_json::from_str(json)
+        .map_err(|e| anyhow::anyhow!("LLM sentiment reply is not valid JSON: {e}"))?;
+    if !parsed.is_object() {
+        return Err(anyhow::anyhow!(
+            "LLM sentiment reply is not a JSON object: {:?}",
+            parsed
+        ));
+    }
+    Ok(parsed)
+}
+
+/// Map a sentiment label to [`Sentiment`], case-insensitively.
+///
+/// The prompt asks for "Positive"/"Negative"/"Neutral" but models emit
+/// "POSITIVE", "positive" and "bullish" alike; an exact match sent everything
+/// but the canonical spelling to Neutral.
+fn sentiment_from_label(label: &str) -> Sentiment {
+    match label.trim().to_lowercase().as_str() {
+        "positive" | "bullish" => Sentiment::Positive,
+        "negative" | "bearish" => Sentiment::Negative,
+        _ => Sentiment::Neutral,
+    }
+}
+
 /// Result of analyzing a single news item
 #[derive(Debug, Clone)]
 pub struct NewsSentimentResult {
@@ -262,4 +279,114 @@ pub struct NewsItem {
     pub content: String,
     pub source: String,
     pub url: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mcp::ollama::OllamaProvider;
+
+    fn service() -> NewsLlmService {
+        NewsLlmService::new(OllamaProvider::new(
+            "test-model".to_string(),
+            "http://localhost".to_string(),
+            11434,
+        ))
+    }
+
+    #[test]
+    fn parses_a_well_formed_sentiment_reply() {
+        let json = r#"{"sentiment":"Positive","sentiment_score":0.6,"confidence":0.8,
+            "explanation":"strong earnings","key_events":["earnings beat"]}"#;
+        let r = service().parse_sentiment_response(json).unwrap();
+        assert_eq!(r.sentiment, Sentiment::Positive);
+        assert_eq!(r.sentiment_score, 0.6);
+        assert_eq!(r.confidence, 0.8);
+        assert_eq!(r.key_events, vec!["earnings beat"]);
+    }
+
+    #[test]
+    fn tolerates_extra_fields_around_the_json() {
+        let reply = format!(
+            "Sure, here's my analysis:\n```json\n{}\n```\nLet me know if you need more.",
+            r#"{"sentiment":"Negative","sentiment_score":-0.4,"confidence":0.7,"explanation":"lawsuit"}"#
+        );
+        let r = service().parse_sentiment_response(&reply).unwrap();
+        assert_eq!(r.sentiment, Sentiment::Negative);
+        assert_eq!(r.explanation, "lawsuit");
+    }
+
+    #[test]
+    fn errors_when_reply_has_no_json() {
+        // A junk reply used to come back as a neutral verdict, indistinguishable
+        // from a real "no signal" assessment.
+        assert!(
+            service()
+                .parse_sentiment_response("I cannot analyze that.")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn errors_on_truncated_json() {
+        assert!(
+            service()
+                .parse_sentiment_response(r#"{"sentiment":"Positive", "sentiment_sc"#)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn errors_when_json_is_not_an_object() {
+        assert!(service().parse_sentiment_response("[1, 2, 3]").is_err());
+    }
+
+    #[test]
+    fn sentiment_label_is_case_insensitive() {
+        for (reply, want) in [
+            (r#"{"sentiment":"POSITIVE"}"#, Sentiment::Positive),
+            (r#"{"sentiment":"positive"}"#, Sentiment::Positive),
+            (r#"{"sentiment":"Negative"}"#, Sentiment::Negative),
+            (r#"{"sentiment":"NEGATIVE"}"#, Sentiment::Negative),
+            (r#"{"sentiment":"Neutral"}"#, Sentiment::Neutral),
+            (r#"{"sentiment":"anything else"}"#, Sentiment::Neutral),
+        ] {
+            let r = service().parse_sentiment_response(reply).unwrap();
+            assert_eq!(r.sentiment, want, "reply: {reply}");
+        }
+    }
+
+    #[test]
+    fn parses_a_well_formed_batch_reply() {
+        let json = r#"{"overall_sentiment":"Positive","sentiment_score":0.5,"confidence":0.9,
+            "summary":"good quarter","key_events":["e1","e2"],"risks":["r1"],"opportunities":["o1"]}"#;
+        let r = service().parse_batch_response(json).unwrap();
+        assert_eq!(r.overall_sentiment, Sentiment::Positive);
+        assert_eq!(r.key_events, vec!["e1", "e2"]);
+        assert_eq!(r.risks, vec!["r1"]);
+        assert_eq!(r.opportunities, vec!["o1"]);
+        assert_eq!(r.summary, "good quarter");
+    }
+
+    #[test]
+    fn batch_reply_defaults_missing_arrays_to_empty() {
+        let json = r#"{"overall_sentiment":"Neutral","sentiment_score":0.0,"confidence":0.5}"#;
+        let r = service().parse_batch_response(json).unwrap();
+        assert!(r.key_events.is_empty());
+        assert!(r.risks.is_empty());
+        assert!(r.opportunities.is_empty());
+    }
+
+    #[test]
+    fn batch_reply_errors_when_not_json() {
+        assert!(service().parse_batch_response("not json at all").is_err());
+    }
+
+    #[test]
+    fn batch_sentiment_label_is_case_insensitive() {
+        let r = service()
+            .parse_batch_response(r#"{"overall_sentiment":"POSITIVE"}"#)
+            .unwrap();
+        assert_eq!(r.overall_sentiment, Sentiment::Positive);
+    }
 }

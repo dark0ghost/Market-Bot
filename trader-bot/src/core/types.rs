@@ -30,6 +30,66 @@ impl CandleInterval {
             CandleInterval::Month1 => "1M",
         }
     }
+
+    /// Parse a configured interval label (`"5m"`, `"1h"`, `"1d"`, `"1M"`).
+    ///
+    /// The month forms are matched *before* lowercasing: `"1M".to_lowercase()` is
+    /// `"1m"`, so a single lowercase pass would silently turn a month into a minute.
+    pub fn parse(label: &str) -> Option<Self> {
+        let trimmed = label.trim();
+        if matches!(trimmed, "1M" | "1month" | "1Month" | "1mo") {
+            return Some(CandleInterval::Month1);
+        }
+        Some(match trimmed.to_lowercase().as_str() {
+            "1m" | "1min" => CandleInterval::Min1,
+            "5m" | "5min" => CandleInterval::Min5,
+            "15m" | "15min" => CandleInterval::Min15,
+            "1h" | "1hour" | "60m" => CandleInterval::Hour1,
+            "4h" | "4hour" => CandleInterval::Hour4,
+            "1d" | "1day" | "day" => CandleInterval::Day1,
+            "1w" | "1week" | "week" => CandleInterval::Week1,
+            "1month" | "month" => CandleInterval::Month1,
+            _ => return None,
+        })
+    }
+
+    /// Minutes one bar of this interval spans.
+    pub const fn bar_minutes(&self) -> u32 {
+        match self {
+            CandleInterval::Min1 => 1,
+            CandleInterval::Min5 => 5,
+            CandleInterval::Min15 => 15,
+            CandleInterval::Hour1 => 60,
+            CandleInterval::Hour4 => 4 * 60,
+            CandleInterval::Day1 => 24 * 60,
+            CandleInterval::Week1 => 7 * 24 * 60,
+            CandleInterval::Month1 => 30 * 24 * 60,
+        }
+    }
+
+    /// Calendar days of history that comfortably cover `bars` candles of this
+    /// interval. `Broker::candles` takes a day count, and a strategy asking for
+    /// 100 five-minute bars does not want 100 *days* of them.
+    ///
+    /// Intraday counts are converted through an ~14h MOEX session and doubled to
+    /// absorb weekends and holidays; daily and coarser pad by a fifth.
+    pub const fn days_for_bars(&self, bars: u32) -> u32 {
+        let days = match self {
+            CandleInterval::Day1 => bars,
+            CandleInterval::Week1 => bars.saturating_mul(7),
+            CandleInterval::Month1 => bars.saturating_mul(30),
+            _ => {
+                let session_minutes = 14 * 60;
+                let trading_days = bars
+                    .saturating_mul(self.bar_minutes())
+                    .div_ceil(session_minutes);
+                let doubled = trading_days.saturating_mul(2);
+                if doubled > 2 { doubled } else { 2 }
+            }
+        };
+        let padded = days.saturating_add(days / 5);
+        if padded > 1 { padded } else { 1 }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -152,6 +212,25 @@ pub struct PositionView {
     pub total_value: f64,
 }
 
+/// Strip the exchange suffix: `SBER@MISX`, `SBER_MISX` and `SBER_TQBR` all
+/// become `SBER`.
+///
+/// Only a trailing code of 3+ alphanumerics is treated as a MIC/class code, so
+/// tickers that legitimately contain `_` (`A_B`) survive untouched. Every broker
+/// keys `PortfolioView.positions` by this form, which is what makes
+/// `Broker::position(ticker)` match.
+pub fn bare_ticker(instrument: &str) -> &str {
+    let base = instrument.split('@').next().unwrap_or(instrument);
+    match base.rfind('_') {
+        Some(i)
+            if base.len() - i > 3 && base[i + 1..].chars().all(|c| c.is_ascii_alphanumeric()) =>
+        {
+            &base[..i]
+        }
+        _ => base,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PortfolioView {
     pub account_id: String,
@@ -160,30 +239,6 @@ pub struct PortfolioView {
     pub positions: Vec<PositionView>,
     pub total_pnl: f64,
     pub total_value: f64,
-}
-
-// ─── Instrument Types ────────────────────────────────────────────────
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct InstrumentInfo {
-    pub ticker: String,
-    pub figi: String,
-    pub name: String,
-    pub currency: String,
-    pub instrument_type: InstrumentKind,
-    pub lot_size: i32,
-    pub min_price_step: f64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub enum InstrumentKind {
-    Share,
-    Bond,
-    Etf,
-    Currency,
-    Future,
-    Option,
-    Crypto,
 }
 
 // ─── Broker Types ────────────────────────────────────────────────────
@@ -213,18 +268,6 @@ impl BrokerKind {
     }
 }
 
-// ─── Data Source Types ───────────────────────────────────────────────
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub enum DataSourceKind {
-    Tinkoff,
-    Finam,
-    MoexIss,
-    Yahoo,
-    Polygon,
-    Other(String),
-}
-
 // ─── Strategy Types ──────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -234,8 +277,8 @@ pub enum StrategyKind {
     Momentum,
     MeanReversion,
     Ai,
-    PairsTrading,
-    StatisticalArbitrage,
+    /// Several rule-based strategies vote; the aggregator picks the winner
+    Multi,
     Custom(String),
 }
 
@@ -247,8 +290,7 @@ impl StrategyKind {
             StrategyKind::Momentum => Cow::Borrowed("momentum"),
             StrategyKind::MeanReversion => Cow::Borrowed("mean_reversion"),
             StrategyKind::Ai => Cow::Borrowed("ai"),
-            StrategyKind::PairsTrading => Cow::Borrowed("pairs"),
-            StrategyKind::StatisticalArbitrage => Cow::Borrowed("stat_arb"),
+            StrategyKind::Multi => Cow::Borrowed("multi"),
             StrategyKind::Custom(s) => Cow::Borrowed(s.as_str()),
         }
     }
@@ -267,14 +309,154 @@ pub struct Signal {
     pub metadata: HashMap<String, String>,
 }
 
-// ─── Conversion helpers ──────────────────────────────────────────────
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-pub const fn to_f64(units: i64, nano: i32) -> f64 {
-    units as f64 + nano as f64 / 1_000_000_000.0
-}
+    #[test]
+    fn candle_interval_labels_are_unique() {
+        let all = [
+            CandleInterval::Min1,
+            CandleInterval::Min5,
+            CandleInterval::Min15,
+            CandleInterval::Hour1,
+            CandleInterval::Hour4,
+            CandleInterval::Day1,
+            CandleInterval::Week1,
+            CandleInterval::Month1,
+        ];
+        let mut labels: Vec<&str> = all.iter().map(|i| i.as_str()).collect();
+        assert_eq!(labels, ["1m", "5m", "15m", "1h", "4h", "1d", "1w", "1M"]);
+        labels.sort_unstable();
+        labels.dedup();
+        assert_eq!(labels.len(), all.len(), "labels must stay distinct");
+    }
 
-pub const fn to_quotation(value: f64) -> (i64, i32) {
-    let units = value as i64;
-    let nano = ((value.fract() * 1_000_000_000.0).round() as i32).abs();
-    (units, nano)
+    #[test]
+    fn broker_kind_as_str_covers_custom_variant() {
+        assert_eq!(BrokerKind::Tinkoff.as_str(), "tinkoff");
+        assert_eq!(BrokerKind::Mock.as_str(), "mock");
+        assert_eq!(BrokerKind::InteractiveBrokers.as_str(), "ib");
+        assert_eq!(BrokerKind::Other("finam".into()).as_str(), "finam");
+    }
+
+    #[test]
+    fn strategy_kind_as_str_matches_registry_keys() {
+        assert_eq!(StrategyKind::Grid.as_str(), "grid");
+        assert_eq!(StrategyKind::MeanReversion.as_str(), "mean_reversion");
+        assert_eq!(StrategyKind::Multi.as_str(), "multi");
+        assert_eq!(StrategyKind::Custom("my_edge".into()).as_str(), "my_edge");
+    }
+
+    #[test]
+    fn interval_parse_maps_labels() {
+        assert_eq!(CandleInterval::parse("5m"), Some(CandleInterval::Min5));
+        assert_eq!(CandleInterval::parse("1h"), Some(CandleInterval::Hour1));
+        assert_eq!(CandleInterval::parse("1d"), Some(CandleInterval::Day1));
+        assert_eq!(CandleInterval::parse("garbage"), None);
+    }
+
+    #[test]
+    fn interval_parse_keeps_month_distinct_from_minute() {
+        // Regression: a single to_lowercase() pass made "1M" match "1m" (minute).
+        assert_eq!(CandleInterval::parse("1M"), Some(CandleInterval::Month1));
+        assert_eq!(CandleInterval::parse("1m"), Some(CandleInterval::Min1));
+        assert_eq!(
+            CandleInterval::parse("1month"),
+            Some(CandleInterval::Month1)
+        );
+        assert_eq!(
+            CandleInterval::parse(CandleInterval::Month1.as_str()),
+            Some(CandleInterval::Month1),
+            "as_str() output must round-trip through parse()"
+        );
+        for i in [
+            CandleInterval::Min1,
+            CandleInterval::Min5,
+            CandleInterval::Min15,
+            CandleInterval::Hour1,
+            CandleInterval::Hour4,
+            CandleInterval::Day1,
+            CandleInterval::Week1,
+            CandleInterval::Month1,
+        ] {
+            assert_eq!(CandleInterval::parse(i.as_str()), Some(i), "{:?}", i);
+        }
+    }
+
+    #[test]
+    fn days_for_bars_converts_intraday_to_days() {
+        // 100 five-minute bars are well under a day of trading, not 100 days.
+        assert!(CandleInterval::Min5.days_for_bars(100) <= 5);
+        assert!(CandleInterval::Min1.days_for_bars(100) <= 5);
+        // Daily bars need at least as many days as bars.
+        assert!(CandleInterval::Day1.days_for_bars(100) >= 100);
+        assert!(CandleInterval::Hour4.days_for_bars(100) > CandleInterval::Min5.days_for_bars(100));
+        // Never zero: the broker calls use the value as a window.
+        assert!(CandleInterval::Min1.days_for_bars(0) >= 1);
+    }
+
+    #[test]
+    fn order_request_serde_round_trip() {
+        let req = OrderRequest {
+            instrument: "BBG004730N88".to_string(),
+            action: OrderAction::Buy,
+            order_type: OrderType::Limit,
+            quantity: 7,
+            price: Some(250.75),
+            account_id: "ACC-1".to_string(),
+            client_order_id: Some("cli-1".to_string()),
+        };
+
+        let json = serde_json::to_string(&req).expect("serialize");
+        let back: OrderRequest = serde_json::from_str(&json).expect("deserialize");
+
+        assert_eq!(back.instrument, req.instrument);
+        assert_eq!(back.action, req.action);
+        assert_eq!(back.order_type, req.order_type);
+        assert_eq!(back.quantity, req.quantity);
+        assert_eq!(back.price, req.price);
+        assert_eq!(back.account_id, req.account_id);
+        assert_eq!(back.client_order_id, req.client_order_id);
+    }
+
+    #[test]
+    fn stop_order_request_serde_round_trip() {
+        let req = StopOrderRequest {
+            instrument: "BBG004730N88".to_string(),
+            action: OrderAction::Sell,
+            kind: StopOrderKind::StopLoss,
+            quantity: 3,
+            stop_price: 240.0,
+            price: None,
+            account_id: "ACC-1".to_string(),
+            client_order_id: None,
+        };
+
+        let json = serde_json::to_string(&req).expect("serialize");
+        let back: StopOrderRequest = serde_json::from_str(&json).expect("deserialize");
+
+        assert_eq!(back.action, req.action);
+        assert_eq!(back.kind, req.kind);
+        assert_eq!(back.quantity, req.quantity);
+        assert_eq!(back.stop_price, req.stop_price);
+        assert_eq!(back.price, None);
+        assert_eq!(back.client_order_id, None);
+    }
+
+    #[test]
+    fn market_order_serializes_without_price() {
+        let req = OrderRequest {
+            instrument: "SBER".to_string(),
+            action: OrderAction::Sell,
+            order_type: OrderType::Market,
+            quantity: 1,
+            price: None,
+            account_id: "ACC-1".to_string(),
+            client_order_id: None,
+        };
+        let value = serde_json::to_value(&req).expect("serialize");
+        assert!(value["price"].is_null());
+        assert_eq!(value["order_type"], "Market");
+    }
 }

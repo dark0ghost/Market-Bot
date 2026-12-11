@@ -1,4 +1,3 @@
-pub mod detectors;
 pub mod finbert;
 pub mod fundamental;
 pub mod fundamental_data;

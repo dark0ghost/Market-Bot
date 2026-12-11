@@ -122,3 +122,108 @@ impl FundamentalPredictor {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analysis::fundamental::{
+        FinancialHealthMetrics, FundamentalAnalysis, GrowthMetrics, ProfitabilityMetrics,
+        ValuationMetrics,
+    };
+
+    fn fund(rating: CompanyRating) -> FundamentalAnalysis {
+        FundamentalAnalysis {
+            ticker: "SBER".to_string(),
+            company_name: "Sberbank".to_string(),
+            market_cap: Some(1_000_000.0),
+            valuation: ValuationMetrics::default(),
+            profitability: ProfitabilityMetrics::default(),
+            financial_health: FinancialHealthMetrics::default(),
+            growth: GrowthMetrics::default(),
+            dividends: None,
+            overall_score: 50.0,
+            rating,
+            key_risks: vec![],
+            key_strengths: vec![],
+        }
+    }
+
+    fn ctx_with(fund: FundamentalAnalysis) -> PredictionContext {
+        let mut ctx = PredictionContext::new("SBER");
+        ctx.fundamental = Some(fund);
+        ctx
+    }
+
+    #[tokio::test]
+    async fn no_fundamental_data_holds() {
+        let ctx = PredictionContext::new("SBER");
+        let p = FundamentalPredictor::new().predict(&ctx).await.unwrap();
+        assert_eq!(p.action, Action::Hold);
+        assert_eq!(p.conviction, 0.0);
+    }
+
+    #[tokio::test]
+    async fn excellent_rating_alone_signals_buy() {
+        let p = FundamentalPredictor::new()
+            .predict(&ctx_with(fund(CompanyRating::Excellent)))
+            .await
+            .unwrap();
+        assert_eq!(p.action, Action::Buy);
+    }
+
+    #[tokio::test]
+    async fn very_poor_rating_alone_signals_sell() {
+        let p = FundamentalPredictor::new()
+            .predict(&ctx_with(fund(CompanyRating::VeryPoor)))
+            .await
+            .unwrap();
+        assert_eq!(p.action, Action::Sell);
+    }
+
+    #[tokio::test]
+    async fn fair_rating_with_no_other_metrics_holds() {
+        let p = FundamentalPredictor::new()
+            .predict(&ctx_with(fund(CompanyRating::Fair)))
+            .await
+            .unwrap();
+        assert_eq!(p.action, Action::Hold);
+    }
+
+    #[tokio::test]
+    async fn cheap_pe_and_high_roe_reinforce_a_good_rating() {
+        let mut f = fund(CompanyRating::Good);
+        f.valuation.pe_ratio = Some(8.0);
+        f.profitability.roe = Some(25.0);
+        f.growth.revenue_growth_yoy = Some(30.0);
+        let p = FundamentalPredictor::new()
+            .predict(&ctx_with(f))
+            .await
+            .unwrap();
+        assert_eq!(p.action, Action::Buy);
+        assert!(*p.features.get("pe_signal").unwrap() > 0.0);
+        assert!(*p.features.get("roe_signal").unwrap() > 0.0);
+        assert!(*p.features.get("growth_signal").unwrap() > 0.0);
+    }
+
+    #[tokio::test]
+    async fn negative_pe_is_treated_as_neutral_not_penalised() {
+        let mut f = fund(CompanyRating::Fair);
+        f.valuation.pe_ratio = Some(-5.0);
+        let p = FundamentalPredictor::new()
+            .predict(&ctx_with(f))
+            .await
+            .unwrap();
+        assert_eq!(*p.features.get("pe_signal").unwrap(), 0.0);
+    }
+
+    #[tokio::test]
+    async fn declining_revenue_drags_conviction_down() {
+        let mut f = fund(CompanyRating::Fair);
+        f.growth.revenue_growth_yoy = Some(-15.0);
+        let p = FundamentalPredictor::new()
+            .predict(&ctx_with(f))
+            .await
+            .unwrap();
+        assert!(*p.features.get("growth_signal").unwrap() < 0.0);
+    }
+}

@@ -130,6 +130,7 @@ mod tests {
             min_confidence: 0.5,
             force_regime: None,
             memory_path: None,
+            ..Default::default()
         };
         let strategy = AiStrategy::new("test".to_string(), config, agent);
         assert_eq!(strategy.name(), "ai");
@@ -154,6 +155,7 @@ mod tests {
             min_confidence: 0.6,
             force_regime: None,
             memory_path: None,
+            ..Default::default()
         };
         let strategy = AiStrategy::new("test".to_string(), config, agent);
         assert!(strategy.validate().is_ok());
@@ -177,6 +179,7 @@ mod tests {
             min_confidence: 1.5,
             force_regime: None,
             memory_path: None,
+            ..Default::default()
         };
         let strategy = AiStrategy::new("test".to_string(), config, agent);
         assert!(strategy.validate().is_err());
@@ -200,6 +203,7 @@ mod tests {
             min_confidence: 0.7,
             force_regime: Some("trending".to_string()),
             memory_path: None,
+            ..Default::default()
         };
         let strategy = AiStrategy::new("test".to_string(), config, agent);
         assert_eq!(strategy.config().min_confidence, 0.7);
@@ -282,6 +286,7 @@ mod tests {
             max_position_pct: 0.15,
             market_regime: MarketRegime::Trending,
             candles: vec![],
+            market_research: None,
         };
 
         let decision = agent
@@ -345,15 +350,16 @@ mod tests {
                 current_value: 25000.0,
             }),
             risk_config: Some(RiskManagementConfig {
-                max_loss_pct: 0.05,
-                take_profit_pct: 0.10,
-                stop_loss_pct: 0.03,
+                max_loss_pct: 5.0,
+                take_profit_pct: 10.0,
+                stop_loss_pct: 3.0,
                 max_open_positions: 5,
                 min_balance_reserve: 50000.0,
             }),
             max_position_pct: 0.15,
             market_regime: MarketRegime::Trending,
             candles: vec![],
+            market_research: None,
         };
 
         let decision = agent
@@ -432,6 +438,7 @@ mod tests {
             max_position_pct: 0.10,
             market_regime: MarketRegime::Quiet,
             candles: vec![],
+            market_research: None,
         };
 
         let decision = agent
@@ -474,6 +481,7 @@ mod tests {
             max_position_pct: 0.10,
             market_regime: MarketRegime::Volatile,
             candles: vec![],
+            market_research: None,
         };
 
         let decision = agent
@@ -507,6 +515,7 @@ mod tests {
             max_position_pct: 0.1,
             market_regime: MarketRegime::Ranging,
             candles: vec![],
+            market_research: None,
         };
 
         let decision = agent
@@ -554,15 +563,16 @@ mod tests {
             available_balance: 200000.0,
             current_position: None,
             risk_config: Some(RiskManagementConfig {
-                max_loss_pct: 0.05,
-                take_profit_pct: 0.10,
-                stop_loss_pct: 0.03,
+                max_loss_pct: 5.0,
+                take_profit_pct: 10.0,
+                stop_loss_pct: 3.0,
                 max_open_positions: 3,
                 min_balance_reserve: 10000.0,
             }),
             max_position_pct: 0.20,
             market_regime: MarketRegime::Trending,
             candles: vec![],
+            market_research: None,
         };
 
         let decision = agent
@@ -585,6 +595,11 @@ mod tests {
             (sl - 97.0).abs() < 0.1,
             "Stop loss should be ~97 (3% below 100), got {:.2}",
             sl
+        );
+        assert!(
+            (tp - 110.0).abs() < 0.1,
+            "Take profit should be ~110 (10% above 100), got {:.2}",
+            tp
         );
     }
 
@@ -641,6 +656,7 @@ mod tests {
             max_position_pct: 0.25,
             market_regime: MarketRegime::Trending,
             candles: vec![],
+            market_research: None,
         };
 
         let decision = agent

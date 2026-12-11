@@ -2,7 +2,7 @@
 
 ## MockBroker
 
-In-memory broker for backtesting and integration testing. All state lives in `Arc<Mutex<MockState>>` - no network calls.
+in-memory broker for paper trading and integration testing. All state lives in `Arc<Mutex<MockState>>` - no network calls.
 
 **What it's for:** testing strategies without real money or API keys. You seed it with candles and prices, then run decisions against it. Every order fills instantly at current price. Useful in unit tests and CI.
 

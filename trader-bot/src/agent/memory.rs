@@ -143,6 +143,41 @@ impl DecisionMemory {
         &self.records
     }
 
+    /// Push a record into RAM only — caller is responsible for persistence.
+    /// Used by `PositionTracker::record_close`, which is sync and cannot await `save`.
+    pub fn push_in_memory(&mut self, record: DecisionRecord) {
+        if self.records.len() >= self.max_records {
+            self.records.pop_front();
+        }
+        self.records.push_back(record);
+    }
+
+    /// Close the most recent still-open record for `ticker` **in place**.
+    ///
+    /// Closing used to append a copy of the record via [`Self::push_in_memory`],
+    /// leaving the original open entry behind forever — the closed copy and the
+    /// stale open one both counted in `total_trades`.
+    ///
+    /// Returns `false` when there is nothing open to close (already closed, or
+    /// no record for the ticker).
+    pub fn close_open(&mut self, ticker: &str, exit_price: f64) -> bool {
+        let index = self
+            .records
+            .iter()
+            .rposition(|r| r.ticker == ticker && r.successful.is_none());
+        match index {
+            Some(i) => {
+                self.records[i].close(exit_price);
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
     pub fn recent(&self, n: usize) -> Vec<&DecisionRecord> {
         self.records.iter().rev().take(n).collect()
     }
@@ -380,5 +415,68 @@ mod tests {
             mem.add(l).await.unwrap();
         }
         assert!((mem.profit_factor(10) - 1.333).abs() < 0.01);
+    }
+
+    #[tokio::test]
+    async fn close_open_closes_in_place_instead_of_appending() {
+        // Closing used to push a second, closed copy of the record and leave the
+        // original open — every close counted twice and stayed "open" forever.
+        let mut mem = DecisionMemory::new(100);
+        mem.add(DecisionRecord::new(
+            "AAPL",
+            Action::Buy,
+            0.8,
+            100.0,
+            None,
+            "",
+            "t",
+        ))
+        .await
+        .unwrap();
+        assert_eq!(mem.total_trades(), 1);
+
+        assert!(mem.close_open("AAPL", 110.0));
+        assert_eq!(mem.total_trades(), 1, "close must not append a record");
+        assert_eq!(mem.records()[0].exit_price, Some(110.0));
+        assert_eq!(mem.records()[0].pnl, Some(10.0));
+
+        // Already closed: a second close is a no-op, not a rewrite.
+        assert!(!mem.close_open("AAPL", 120.0));
+        assert_eq!(mem.records()[0].exit_price, Some(110.0));
+    }
+
+    #[tokio::test]
+    async fn close_open_only_touches_the_matching_open_record() {
+        let mut mem = DecisionMemory::new(100);
+        mem.add(DecisionRecord::new(
+            "AAPL",
+            Action::Buy,
+            0.8,
+            100.0,
+            None,
+            "",
+            "t",
+        ))
+        .await
+        .unwrap();
+        mem.add(DecisionRecord::new(
+            "MSFT",
+            Action::Buy,
+            0.8,
+            200.0,
+            None,
+            "",
+            "t",
+        ))
+        .await
+        .unwrap();
+
+        assert!(
+            !mem.close_open("ZZZZ", 1.0),
+            "unknown ticker closes nothing"
+        );
+        assert!(mem.close_open("MSFT", 210.0));
+        assert_eq!(mem.records()[0].exit_price, None, "AAPL must stay open");
+        assert_eq!(mem.records()[1].exit_price, Some(210.0));
     }
 }

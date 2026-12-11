@@ -1,7 +1,16 @@
 use anyhow::Result;
+use quick_xml::Reader;
+use quick_xml::events::Event;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+use tokio::sync::Mutex;
+
+/// How long a parsed RSS feed is reused before it is fetched again. The
+/// pipeline analyses every instrument on every tick, so without this each
+/// instrument re-downloads all nine feeds.
+const FEED_TTL: Duration = Duration::from_secs(300);
 
 /// News search result
 #[derive(Debug, Clone)]
@@ -65,10 +74,78 @@ pub struct NewsSentiment {
     pub key_events: Vec<String>,
 }
 
-/// News analysis service
+/// An RSS feed source with a stable name and URL.
+#[derive(Debug, Clone)]
+pub struct RssFeed {
+    pub name: String,
+    pub url: String,
+}
+
+/// Discoverable RSS feeds. Names match the ones used in the training
+/// data-collection config (`training/data_collection/config.yaml`).
+fn known_feeds() -> Vec<RssFeed> {
+    vec![
+        RssFeed {
+            name: "interfax".to_string(),
+            url: "https://www.interfax.ru/rss.asp".to_string(),
+        },
+        RssFeed {
+            name: "cbr_news".to_string(),
+            url: "https://www.cbr.ru/rss/RssNews".to_string(),
+        },
+        RssFeed {
+            name: "vedomosti_finance".to_string(),
+            url: "https://www.vedomosti.ru/rss/rubric/finance".to_string(),
+        },
+        RssFeed {
+            name: "tass".to_string(),
+            url: "https://tass.ru/rss/v2.xml".to_string(),
+        },
+        RssFeed {
+            name: "prime".to_string(),
+            url: "https://1prime.ru/export/rss2/index.xml".to_string(),
+        },
+        RssFeed {
+            name: "banki".to_string(),
+            url: "https://www.banki.ru/xml/news.rss".to_string(),
+        },
+        RssFeed {
+            name: "smartlab".to_string(),
+            url: "https://smart-lab.ru/exchange/rss/".to_string(),
+        },
+        RssFeed {
+            name: "finmarket".to_string(),
+            url: "https://www.finmarket.ru/rss/".to_string(),
+        },
+        RssFeed {
+            name: "rbc".to_string(),
+            url: "https://www.rbc.ru/rss/".to_string(),
+        },
+    ]
+}
+
+/// Resolve feed URLs from configured source names.
+fn resolve_feeds(sources: &[String]) -> Vec<RssFeed> {
+    let known = known_feeds();
+    sources
+        .iter()
+        .filter_map(|name| {
+            known.iter().find(|f| &f.name == name).cloned().or_else(|| {
+                log::warn!("Unknown news source '{}' - ignoring", name);
+                None
+            })
+        })
+        .collect()
+}
+
+/// News analysis service. Pulls headlines from RSS feeds and filters them
+/// by the instrument's ticker/company name.
 pub struct NewsAnalyzer {
     client: Client,
-    sources: Vec<String>,
+    feeds: Vec<RssFeed>,
+    /// feed name → (fetched at, parsed articles). Failures are not cached: a
+    /// feed that was down is retried on the next tick.
+    feed_cache: Mutex<HashMap<String, (Instant, Vec<NewsArticle>)>>,
 }
 
 impl NewsAnalyzer {
@@ -79,32 +156,28 @@ impl NewsAnalyzer {
             .build()
             .unwrap_or_default();
 
-        NewsAnalyzer { client, sources }
+        NewsAnalyzer {
+            client,
+            feeds: resolve_feeds(&sources),
+            feed_cache: Mutex::new(HashMap::new()),
+        }
     }
 
     /// Analyze news by instrument
     pub async fn analyze(&self, ticker: &str, company_name: &str) -> Result<NewsSentiment> {
         let mut articles = Vec::new();
 
-        // Search news by sources
-        for source in &self.sources {
-            match source.as_str() {
-                "tinkoff" => {
-                    let tinkoff_news = self.search_tinkoff_news(ticker).await?;
-                    articles.extend(tinkoff_news);
-                }
-                "investing" => {
-                    let investing_news = self.search_investing_news(ticker).await?;
-                    articles.extend(investing_news);
-                }
-                "bloomberg" => {
-                    let bloomberg_news = self.search_bloomberg_news(company_name).await?;
-                    articles.extend(bloomberg_news);
-                }
-                _ => {
-                    log::warn!("Unknown news source: {}", source);
-                }
-            }
+        for feed in &self.feeds {
+            let feed_articles = self.fetch_feed(feed).await.unwrap_or_else(|e| {
+                log::warn!("RSS fetch failed for {}: {}", feed.name, e);
+                Vec::new()
+            });
+            // Keep only items that mention the instrument.
+            articles.extend(
+                feed_articles
+                    .into_iter()
+                    .filter(|a| matches_instrument(&a.title, ticker, company_name)),
+            );
         }
 
         // Sentiment analysis
@@ -122,42 +195,30 @@ impl NewsAnalyzer {
         })
     }
 
-    /// Search news in Tinkoff source
-    async fn search_tinkoff_news(&self, ticker: &str) -> Result<Vec<NewsArticle>> {
-        // Use DuckDuckGo to search Tinkoff Invest news
-        let query = format!("{} stock news site:tinkoff.ru", ticker);
-        let articles = self.duckduckgo_search(&query).await?;
-        Ok(articles)
-    }
-
-    /// Search news on Investing.com
-    async fn search_investing_news(&self, ticker: &str) -> Result<Vec<NewsArticle>> {
-        let query = format!("{} stock news site:investing.com", ticker);
-        let articles = self.duckduckgo_search(&query).await?;
-        Ok(articles)
-    }
-
-    /// Search news on Bloomberg
-    async fn search_bloomberg_news(&self, company_name: &str) -> Result<Vec<NewsArticle>> {
-        let query = format!("{} stock news site:bloomberg.com", company_name);
-        let articles = self.duckduckgo_search(&query).await?;
-        Ok(articles)
-    }
-
-    /// Search via DuckDuckGo
-    async fn duckduckgo_search(&self, query: &str) -> Result<Vec<NewsArticle>> {
-        // Note: This is a simplified implementation
-        // In production, use a full API or parsing
-        let url = format!("https://html.duckduckgo.com/html/?q={}", query);
-
-        match self.client.get(&url).send().await {
-            Ok(response) => {
-                let _text = response.text().await?;
-                // Simplified parsing - in reality, use an HTML parser
-                Ok(vec![]) // Placeholder - real implementation via task agent
-            }
-            Err(_) => Ok(vec![]),
+    /// Parsed articles for one feed, from cache when fresh.
+    ///
+    /// The cache is keyed by feed name and shared across instruments: headlines
+    /// are the same for every ticker, only the instrument filter below differs.
+    async fn fetch_feed(&self, feed: &RssFeed) -> Result<Vec<NewsArticle>> {
+        if let Some((at, articles)) = self.feed_cache.lock().await.get(&feed.name)
+            && at.elapsed() < FEED_TTL
+        {
+            return Ok(articles.clone());
         }
+
+        let body = self
+            .client
+            .get(&feed.url)
+            .send()
+            .await?
+            .error_for_status()?;
+        let text = body.text().await?;
+        let articles = parse_rss(&text, &feed.name);
+        self.feed_cache
+            .lock()
+            .await
+            .insert(feed.name.clone(), (Instant::now(), articles.clone()));
+        Ok(articles)
     }
 
     /// Calculate overall sentiment score
@@ -189,6 +250,119 @@ impl NewsAnalyzer {
             .join(" ");
         Ok(crate::analysis::key_events::extract_key_events(&combined))
     }
+}
+
+/// True when `title` mentions the ticker or the company name (case-insensitive).
+fn matches_instrument(title: &str, ticker: &str, company_name: &str) -> bool {
+    let lower = title.to_lowercase();
+    let ticker_l = ticker.to_lowercase();
+    let name_l = company_name.to_lowercase();
+    // Ticker match must be on a word/abbreviation boundary to avoid false
+    // positives on short tickers like "T".
+    let ticker_hit = ticker_l.len() >= 2
+        && lower
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| w == ticker_l);
+    let name_hit = !name_l.is_empty() && lower.contains(&name_l);
+    ticker_hit || name_hit
+}
+
+/// Minimal RSS 2.0 parser: extracts title/link/pubDate/description from
+/// every `<item>` (also tolerates Atom `<entry>`).
+fn parse_rss(xml: &str, source: &str) -> Vec<NewsArticle> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+
+    let mut articles = Vec::new();
+
+    // Current item being accumulated.
+    let mut in_item = false;
+    let mut in_entry = false;
+    let mut cur = NewsArticle {
+        title: String::new(),
+        content: String::new(),
+        source: source.to_string(),
+        url: String::new(),
+        published_at: None,
+        sentiment: None,
+    };
+    // Active element name inside an item.
+    let mut element: Option<String> = None;
+
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
+                let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                if name == "item" {
+                    in_item = true;
+                } else if name == "entry" {
+                    in_entry = true;
+                } else if in_item || in_entry {
+                    element = Some(name);
+                }
+            }
+            Ok(Event::Text(t)) => {
+                if element.is_some() {
+                    let text = t.unescape().unwrap_or_default().to_string();
+                    match element.as_deref() {
+                        Some("title") => cur.title.push_str(&text),
+                        Some("link") => {
+                            // RSS `<link>url</link>` carries the URL as text.
+                            if cur.url.is_empty() && !text.is_empty() {
+                                cur.url = text;
+                            }
+                        }
+                        Some("description") | Some("summary") => cur.content.push_str(&text),
+                        Some("pubDate") | Some("published") | Some("updated")
+                            if cur.published_at.is_none() =>
+                        {
+                            cur.published_at = Some(text);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::End(e)) => {
+                let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                if name == "item" || name == "entry" {
+                    if !cur.title.is_empty() {
+                        articles.push(std::mem::replace(
+                            &mut cur,
+                            NewsArticle {
+                                title: String::new(),
+                                content: String::new(),
+                                source: source.to_string(),
+                                url: String::new(),
+                                published_at: None,
+                                sentiment: None,
+                            },
+                        ));
+                    }
+                    in_item = false;
+                    in_entry = false;
+                    element = None;
+                } else if in_item || in_entry {
+                    element = None;
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => {
+                log::debug!("RSS parse error in {}: {}", source, e);
+                break;
+            }
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    // Set url from link if present; otherwise fall back to a placeholder.
+    for a in &mut articles {
+        if a.url.is_empty() {
+            a.url = "#".to_string();
+        }
+    }
+    articles
 }
 
 #[cfg(test)]
@@ -244,5 +418,122 @@ mod tests {
         assert_eq!(format!("{}", Sentiment::Positive), "Positive");
         assert_eq!(format!("{}", Sentiment::Negative), "Negative");
         assert_eq!(format!("{}", Sentiment::Neutral), "Neutral");
+    }
+
+    #[test]
+    fn test_parse_rss_extracts_items() {
+        let xml = r#"<?xml version="1.0"?>
+<rss version="2.0">
+  <channel>
+    <item>
+      <title>Sberbank reports record profit</title>
+      <link>https://example.com/1</link>
+      <pubDate>Tue, 01 Oct 2026 10:00:00 GMT</pubDate>
+      <description>Strong quarterly results.</description>
+    </item>
+    <item>
+      <title>Another headline</title>
+      <link>https://example.com/2</link>
+    </item>
+  </channel>
+</rss>"#;
+
+        let articles = parse_rss(xml, "test");
+        assert_eq!(articles.len(), 2);
+        assert_eq!(articles[0].title, "Sberbank reports record profit");
+        assert_eq!(articles[0].url, "https://example.com/1");
+        assert_eq!(
+            articles[0].published_at.as_deref(),
+            Some("Tue, 01 Oct 2026 10:00:00 GMT")
+        );
+        assert_eq!(articles[0].source, "test");
+        assert_eq!(articles[1].url, "https://example.com/2");
+    }
+
+    #[test]
+    fn test_parse_rss_skips_empty_items() {
+        let xml = r#"<rss><channel><item></item></channel></rss>"#;
+        let articles = parse_rss(xml, "test");
+        assert!(articles.is_empty());
+    }
+
+    #[test]
+    fn test_matches_instrument_ticker() {
+        assert!(matches_instrument(
+            "Sberbank shares rise today",
+            "SBER",
+            "Sberbank"
+        ));
+        assert!(matches_instrument(
+            "Рост акций Сбербанка",
+            "SBER",
+            "Сбербанк"
+        ));
+        // Word-boundary on short ticker to avoid false positives.
+        assert!(!matches_instrument(
+            "The market is open",
+            "T",
+            "T-Technologies"
+        ));
+        assert!(matches_instrument(
+            "T-Technologies dividend news",
+            "T",
+            "T-Technologies"
+        ));
+        // Company name match.
+        assert!(matches_instrument(
+            "Gazprom expands pipeline",
+            "GAZP",
+            "Gazprom"
+        ));
+        assert!(!matches_instrument("Oil prices fall", "SBER", "Sberbank"));
+    }
+
+    #[tokio::test]
+    async fn feed_cache_serves_a_fresh_second_call_without_network() {
+        // An unreachable URL proves the second call never left the process: it
+        // would fail instead of returning the seeded articles.
+        let analyzer = NewsAnalyzer::new(vec![]);
+        let feed = RssFeed {
+            name: "test".to_string(),
+            url: "http://127.0.0.1:1/never".to_string(),
+        };
+        let seeded = vec![NewsArticle {
+            title: "seeded headline".to_string(),
+            content: String::new(),
+            source: "test".to_string(),
+            url: "#".to_string(),
+            published_at: None,
+            sentiment: None,
+        }];
+        analyzer
+            .feed_cache
+            .lock()
+            .await
+            .insert("test".to_string(), (Instant::now(), seeded));
+
+        let articles = analyzer.fetch_feed(&feed).await.expect("from cache");
+        assert_eq!(articles.len(), 1);
+        assert_eq!(articles[0].title, "seeded headline");
+    }
+
+    #[tokio::test]
+    async fn feed_cache_entry_expires() {
+        let analyzer = NewsAnalyzer::new(vec![]);
+        let feed = RssFeed {
+            name: "test".to_string(),
+            url: "http://127.0.0.1:1/never".to_string(),
+        };
+        // An entry stamped older than the TTL must be refetched — and this URL
+        // cannot be fetched, so the call has to fail rather than serve it.
+        let stale = Instant::now()
+            .checked_sub(FEED_TTL + Duration::from_secs(1))
+            .expect("system uptime");
+        analyzer
+            .feed_cache
+            .lock()
+            .await
+            .insert("test".to_string(), (stale, vec![]));
+        assert!(analyzer.fetch_feed(&feed).await.is_err());
     }
 }

@@ -1,5 +1,30 @@
 use crate::config::RiskManagementConfig;
 
+/// Today's date on the Moscow exchange calendar (MSK = UTC+3).
+pub fn msk_today() -> chrono::NaiveDate {
+    (chrono::Utc::now() + chrono::Duration::hours(3)).date_naive()
+}
+
+/// PnL since the first equity reading of `today`, plus the baseline it is
+/// measured against. Re-anchors when the date rolls over.
+///
+/// 0.0 as a baseline disables the daily-loss breaker in
+/// [`evaluate_pre_trade`] — callers must pass a real equity figure.
+pub fn daily_pnl(
+    anchor: &mut Option<(chrono::NaiveDate, f64)>,
+    today: chrono::NaiveDate,
+    equity: f64,
+) -> (f64, f64) {
+    let start = match *anchor {
+        Some((day, start)) if day == today => start,
+        _ => {
+            *anchor = Some((today, equity));
+            equity
+        }
+    };
+    (equity - start, start)
+}
+
 /// Result of a pre-trade risk evaluation.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PreTradeCheck {
