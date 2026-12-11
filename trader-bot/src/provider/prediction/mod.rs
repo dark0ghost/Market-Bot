@@ -378,7 +378,7 @@ mod tests {
     /// a provider that is broken (no model, dead endpoint).
     fn always_failing_llm() -> PredictionProviderKind {
         PredictionProviderKind::Llm(llm::LlmPredictor::new(
-            crate::mcp::ollama::OllamaProvider::new(
+            llm_pipeline::OllamaProvider::new(
                 "test".to_string(),
                 "http://127.0.0.1".to_string(),
                 1,

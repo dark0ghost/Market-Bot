@@ -1,8 +1,8 @@
 use super::news::Sentiment;
-use crate::mcp::llm_provider::LlmProvider;
-use crate::mcp::ollama::OllamaProvider;
 use anyhow::Result;
 use async_trait::async_trait;
+use llm_pipeline::LlmProvider;
+use llm_pipeline::OllamaProvider;
 use std::sync::Arc;
 
 /// Trait abstracting news sentiment analysis (Ollama or FinBERT).
@@ -224,7 +224,7 @@ impl NewsSentimentAnalyzer for NewsLlmService {
 /// the callers then fed a fake neutral signal into the decision. Failing here
 /// lets each caller decide (the batch path keeps neutral on `Err`).
 fn parse_json_reply(content: &str) -> Result<serde_json::Value> {
-    let json = crate::mcp::llm_provider::extract_json_block(content)
+    let json = llm_pipeline::extract_json_block(content)
         .map_err(|e| anyhow::anyhow!("LLM sentiment reply has no JSON block ({e}): {content:?}"))?;
     let parsed: serde_json::Value = serde_json::from_str(json)
         .map_err(|e| anyhow::anyhow!("LLM sentiment reply is not valid JSON: {e}"))?;
@@ -284,7 +284,7 @@ pub struct NewsItem {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mcp::ollama::OllamaProvider;
+    use llm_pipeline::OllamaProvider;
 
     fn service() -> NewsLlmService {
         NewsLlmService::new(OllamaProvider::new(

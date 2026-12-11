@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["trader-bot"]
+members = ["trader-bot", "crates/llm-pipeline"]
 
 [workspace.package]
 version = "0.3.0"
@@ -19,6 +19,8 @@ anyhow = "1.0.99"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 reqwest = "0.12.15"
+ollama-rs = "0.3.1"
+llm-pipeline = { path = "crates/llm-pipeline" }
 
 # ─── docs.rs metadata ────────────────────────────────────────────────
 [workspace.metadata.docs.rs]

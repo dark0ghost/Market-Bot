@@ -1,8 +1,8 @@
 use crate::agent::Action;
-use crate::mcp::llm_provider::LlmProvider;
-use crate::mcp::ollama::OllamaProvider;
 use crate::provider::prediction::{Prediction, PredictionContext};
 use anyhow::Result;
+use llm_pipeline::LlmProvider;
+use llm_pipeline::OllamaProvider;
 use std::collections::HashMap;
 
 #[derive(Clone)]
@@ -89,7 +89,7 @@ impl LlmPredictor {
     }
 
     fn parse_response(&self, content: &str, _ctx: &PredictionContext) -> Result<Prediction> {
-        let json_str = crate::mcp::llm_provider::extract_json_block(content)?;
+        let json_str = llm_pipeline::extract_json_block(content)?;
 
         let parsed: serde_json::Value = serde_json::from_str(json_str)
             .map_err(|e| anyhow::anyhow!("LLM JSON parse error: {}", e))?;

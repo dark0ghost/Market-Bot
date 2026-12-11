@@ -2,6 +2,38 @@
 
 Все изменения в проекте Market Bot.
 
+## [Unreleased] - 2026-12-11
+
+### Изменено
+
+#### Крейт `llm-pipeline` выделен из `trader-bot`
+- Транспорт и парсинг LLM (`OllamaProvider`, trait `LlmProvider`,
+  `extract_json_block`) переехали в workspace-крейт
+  `crates/llm-pipeline` — направление зависимостей теперь
+  компилятор-гарантированное (крейт не знает о трейдинге), `trader-bot`
+  ре-экспортирует через `trader_bot::mcp::…` для совместимости.
+- Из зависимостей `trader-bot` убран `ollama-rs` (переехал в `llm-pipeline`,
+  фичи `stream`/`macros`/`tool-implementations` не использовались).
+
+#### Аналитические data-инструменты вместо MCP-трейдинга
+- Finam: владелец подтвердил — управление счётом через MCP недоступно.
+  Order-placement код удалён, `FinamMcpBroker` → `FinamMcpData`
+  (candles/quotes/book/account info), подключён к `get_candles_for_analysis`
+  как источник свечей для аккаунтов без SDK. `broker: "finam_mcp"` отклоняется
+  в `broker_setup` (торговля — `broker: "finam"` REST).
+- T-Invest: аналогично — `TInvestMcpBroker` → `TInvestMcpData`
+  (`invest_get_candles`/`get_market_values`/`get_orderbook`),
+  `broker: "t_invest_mcp"` отклоняется (торговля — `broker: "tinkoff"` gRPC SDK).
+- Каскад свечей в `get_candles_for_analysis`: SDK → T-Invest MCP → Finam MCP →
+  skip TA; чинит «No SDK for candle data — skipping TA» для mock/finam аккаунтов.
+
+#### Исправления безопасности и зависимости
+- `cargo audit`: 17 уязвимостей → 0 (`rmcp` 3.13, `quick-xml` 0.41, `ort` rc.15,
+  `tokio`/`rustls`/`serde_json`/`h2` — свежие).
+- `t-invest-sdk` 0.17.0 → 0.18.0.
+- План 08: этапы 0–1 выполнены (контракт `ResearchReport`, граф `langgraph`
+  0.2.5 in-process, Redis-хранилище отчётов, токен-гейт).
+
 ## [Unreleased] - 2026-07-31
 
 ### Добавлено

@@ -1,15 +1,22 @@
+//! The chat transport: one request per call, no history kept.
+
 use ollama_rs::Ollama;
 use ollama_rs::error::OllamaError;
 use ollama_rs::generation::chat::request::ChatMessageRequest;
 use ollama_rs::generation::chat::{ChatMessage, ChatMessageResponse};
 use ollama_rs::generation::parameters::FormatType;
 
-use crate::mcp::llm_provider::LlmProvider;
+/// Provider-agnostic chat port. Async methods in an inherent trait (edition
+/// 2024 style, mirrors the original `trader-bot` definition).
+#[allow(async_fn_in_trait)]
+pub trait LlmProvider<T, E> {
+    async fn send_message(&self, text: String) -> Result<T, E>;
+}
 
 pub type LlmError = OllamaError;
 pub type LlmMessage = ChatMessageResponse;
 
-/// Stateless chat client: one request per call, no history kept.
+/// Stateless Ollama chat client: one request per call, no history kept.
 ///
 /// This used to hold a `Coordinator`, which accumulates every message. That grew
 /// RAM and latency without bound and leaked one ticker's prompt into the next
@@ -65,8 +72,8 @@ impl LlmProvider<LlmMessage, LlmError> for OllamaProvider {
 }
 
 #[cfg(test)]
-mod test {
-    use crate::mcp::ollama::OllamaProvider;
+mod tests {
+    use super::*;
 
     /// Two calls must not share history: the second request carries one message,
     /// not the first call's prompt plus the second.

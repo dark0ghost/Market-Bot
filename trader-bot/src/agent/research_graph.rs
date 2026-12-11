@@ -31,9 +31,9 @@ use crate::agent::research_report::{
     ResearchSource,
 };
 use crate::agent::research_store_redis::RedisReportStore;
-use crate::mcp::llm_provider::LlmProvider;
-use crate::mcp::ollama::OllamaProvider;
 use crate::mcp::perplexica::PerplexicaSearcher;
+use llm_pipeline::LlmProvider;
+use llm_pipeline::OllamaProvider;
 use std::time::Duration;
 
 /// Approximate tokens for a text: ~4 characters per token. Good enough for a
@@ -413,7 +413,7 @@ impl ResearchGraph {
                         let prompt_tokens = approx_tokens(&prompt);
                         let response = deps.synth.complete(prompt).await.unwrap_or_default();
                         let tokens = tokens + prompt_tokens + approx_tokens(&response);
-                        let parsed = crate::mcp::llm_provider::extract_json_block(&response)
+                        let parsed = llm_pipeline::extract_json_block(&response)
                             .ok()
                             .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
                             .unwrap_or_else(|| {

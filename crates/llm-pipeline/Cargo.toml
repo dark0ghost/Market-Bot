@@ -1,0 +1,12 @@
+[package]
+name = "llm-pipeline"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+description = "LLM pipeline primitives: provider transport, reply parsing"
+license.workspace = true
+publish = false
+
+[dependencies]
+ollama-rs = { workspace = true }
+anyhow = { workspace = true }

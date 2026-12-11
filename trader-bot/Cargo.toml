@@ -45,7 +45,8 @@ tokenizers = "0.21"
 notify = "7.0"
 
 # ─── LLM / Ollama ─────────────────────────────────────────────────────
-ollama-rs = { version = "0.3.1", features = ["stream", "macros", "tool-implementations"] }
+# Transport + reply parsing live in the dedicated crate (plan: выделить llm pipeline).
+llm-pipeline = { workspace = true }
 
 # ─── New dependencies for refactored architecture ─────────────────────
 async-trait = "0.1"

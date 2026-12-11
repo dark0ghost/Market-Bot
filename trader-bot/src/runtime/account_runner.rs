@@ -8,6 +8,7 @@ use tokio::task::JoinHandle;
 
 use t_invest_sdk::api::HistoricCandle;
 
+use llm_pipeline::OllamaProvider;
 use trader_bot::agent::multi_agent::SupervisorAgent;
 use trader_bot::agent::{self, Action, DecisionContext, ResearchAgent, TradingAgent};
 use trader_bot::analysis::{
@@ -20,7 +21,6 @@ use trader_bot::config::{self, AccountConfig, DecisionMode, StrategyType};
 use trader_bot::core::OrderStatus;
 use trader_bot::execution::PositionTracker;
 use trader_bot::execution::risk_gate::{self, daily_pnl, msk_today};
-use trader_bot::mcp::ollama::OllamaProvider;
 use trader_bot::ml_inference::nlp::FinBertInference;
 use trader_bot::strategy::{GridBot, GridBotConfig, TradingCalendar};
 

@@ -5,10 +5,10 @@ use crate::analysis::{
 };
 use crate::config::RiskManagementConfig;
 use crate::core::OrderType;
-use crate::mcp::llm_provider::LlmProvider;
-use crate::mcp::ollama::OllamaProvider;
 use anyhow::Result;
 use async_trait::async_trait;
+use llm_pipeline::LlmProvider;
+use llm_pipeline::OllamaProvider;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -629,7 +629,7 @@ impl TradingAgent {
         content: &str,
         context: &DecisionContext,
     ) -> Result<TradingDecision> {
-        let json_str = crate::mcp::llm_provider::extract_json_block(content)?;
+        let json_str = llm_pipeline::extract_json_block(content)?;
 
         // Parse JSON with error handling
         let parsed: serde_json::Value = serde_json::from_str(json_str)

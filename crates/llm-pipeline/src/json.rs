@@ -1,7 +1,4 @@
-#[allow(async_fn_in_trait)]
-pub trait LlmProvider<T, E> {
-    async fn send_message(&self, text: String) -> Result<T, E>;
-}
+//! LLM reply parsing primitives.
 
 /// Slice out the outermost `{...}` block of an LLM reply.
 ///

@@ -8,13 +8,13 @@ use std::sync::atomic::AtomicBool;
 
 use trader_bot::{api, config, logging};
 
+use llm_pipeline::OllamaProvider;
 use trader_bot::agent::{OllamaQuery, ResearchAgent, TradingAgent};
 use trader_bot::analysis::{
     FinBertSentimentService, FundamentalDataService, NewsAnalyzer, NewsLlmService,
     NewsSentimentAnalyzer, RegimeDetector, TechnicalAnalyzer,
 };
 use trader_bot::config::{StrategyType, TradingConfig};
-use trader_bot::mcp::ollama::OllamaProvider;
 use trader_bot::ml_inference::nlp::FinBertInference;
 
 mod runtime;
