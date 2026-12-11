@@ -48,5 +48,6 @@ training/data_collected/
 .vscode/
 
 /plans
+/docs/superpowers/*
 
 .claude
