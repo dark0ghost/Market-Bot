@@ -520,6 +520,14 @@ impl Broker for TInvestMcpBroker {
                     .price
                     .map(|p| quantize_price(p, specs.step, &request.action)),
             ),
+            // Stop execution is carried by `create_stoporder` (stop price +
+            // stop condition there), not by a plain order.
+            OrderType::Stop | OrderType::StopLimit => {
+                return Err(anyhow::anyhow!(
+                    "OrderType::{:?} is not a plain order: use place_stop_order",
+                    request.order_type
+                ));
+            }
         };
         let mut args = json!({
             "accountId": self.account_id,
@@ -538,6 +546,7 @@ impl Broker for TInvestMcpBroker {
         }
         let st: OrderState = self.call("invest_create_order", args).await?;
         Ok(OrderResponse {
+            commission: 0.0,
             order_id: st.order_id,
             client_order_id: request.client_order_id,
             instrument: request.instrument,
@@ -588,6 +597,7 @@ impl Broker for TInvestMcpBroker {
         }
         let resp: StopResp = self.call("invest_create_stoporder", args).await?;
         Ok(OrderResponse {
+            commission: 0.0,
             order_id: resp.stop_order_id,
             client_order_id: request.client_order_id,
             instrument: request.instrument,
@@ -641,6 +651,7 @@ impl Broker for TInvestMcpBroker {
                     _ => return None,
                 };
                 Some(OrderResponse {
+                    commission: 0.0,
                     status: map_status(o.execution_report_status.as_deref()),
                     quantity: int(&o.lots_requested) as i32,
                     filled_quantity: int(&o.lots_executed) as i32,

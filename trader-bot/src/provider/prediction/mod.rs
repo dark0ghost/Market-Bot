@@ -34,7 +34,10 @@ pub struct PredictionContext {
     pub news: Option<crate::analysis::NewsSentiment>,
     pub fundamental: Option<crate::analysis::FundamentalAnalysis>,
     /// Merged Perplexica research, shared with the single-agent path
-    pub market_research: Option<String>,
+    pub market_research: Option<crate::agent::research_report::ResearchReport>,
+    /// Recent resolved decisions ("SBER Buy 0.8 → +5.2 (win)"), fed to the LLM
+    /// prompt as few-shot context. Empty when no memory is wired in.
+    pub memory_examples: Vec<String>,
 }
 
 impl PredictionContext {
@@ -51,6 +54,7 @@ impl PredictionContext {
             news: None,
             fundamental: None,
             market_research: None,
+            memory_examples: Vec::new(),
         }
     }
 }
@@ -98,7 +102,10 @@ impl PredictionProviderKind {
 
 pub struct EnsemblePredictor {
     providers: Vec<PredictionProviderKind>,
-    tracker: PredictionTracker,
+    /// `Mutex` so `&self` methods (predict, calibrated lookups) can refit/read
+    /// the tracker; the lock is only ever held for a statement, never across
+    /// an await.
+    tracker: std::sync::Mutex<PredictionTracker>,
     regime_weights: HashMap<MarketRegime, Vec<f64>>,
 }
 
@@ -106,7 +113,7 @@ impl EnsemblePredictor {
     pub fn new(providers: Vec<PredictionProviderKind>, tracker: PredictionTracker) -> Self {
         let mut ep = EnsemblePredictor {
             providers,
-            tracker,
+            tracker: std::sync::Mutex::new(tracker),
             regime_weights: HashMap::new(),
         };
         ep.init_regime_weights();
@@ -160,7 +167,11 @@ impl EnsemblePredictor {
                     continue;
                 }
             };
-            let accuracy = self.tracker.provider_accuracy(provider.provider_id());
+            let accuracy = self
+                .tracker
+                .lock()
+                .expect("tracker mutex poisoned")
+                .provider_accuracy(provider.provider_id());
             let weight = base_weights[i] * (0.5 + 0.5 * accuracy);
             // `0.0_f64.signum()` is 1.0, not 0.0 - a Hold prediction (conviction
             // 0.0, but confidence still clamped above zero by its predictor)
@@ -239,18 +250,30 @@ impl EnsemblePredictor {
                 "total_weight": total_weight,
                 "providers_failed": failures,
                 "regime": format!("{:?}", regime),
+                // Per-predictor breakdown for the proposal (spec:
+                // `PredictorOutput` — name, action, confidence, weight,
+                // reasoning). `signal` is signed strength (confidence ×
+                // direction); weight is the vote share already normalized.
+                "predictors": weighted_predictions.iter().map(|(weight, signal, provider, rationale)| serde_json::json!({
+                    "name": provider,
+                    "action": if *signal > 0.0 { "Buy" } else if *signal < 0.0 { "Sell" } else { "Hold" },
+                    "confidence": signal.abs().clamp(0.0, 1.0),
+                    "weight": weight / total_weight,
+                    "reasoning": rationale,
+                })).collect::<Vec<_>>(),
             }),
             provider: "ensemble".to_string(),
             rationale: combined_rationale.join("; "),
         })
     }
 
-    pub fn tracker(&self) -> &PredictionTracker {
-        &self.tracker
+    /// Short-lived lock; every use is a single statement, never across an await.
+    pub fn tracker(&self) -> std::sync::MutexGuard<'_, PredictionTracker> {
+        self.tracker.lock().expect("tracker mutex poisoned")
     }
 
-    pub fn tracker_mut(&mut self) -> &mut PredictionTracker {
-        &mut self.tracker
+    pub fn tracker_mut(&self) -> std::sync::MutexGuard<'_, PredictionTracker> {
+        self.tracker.lock().expect("tracker mutex poisoned")
     }
 }
 

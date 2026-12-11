@@ -68,8 +68,19 @@ impl LlmPredictor {
 
         if let Some(ref research) = ctx.market_research {
             prompt.push_str("\nMARKET RESEARCH (Perplexica):\n");
-            prompt.push_str(research);
+            prompt.push_str(research.prompt_text());
             prompt.push('\n');
+        }
+
+        // Few-shot history: the bot's own resolved decisions calibrate the
+        // model's confidence to its realized accuracy.
+        if !ctx.memory_examples.is_empty() {
+            prompt.push_str("\nRECENT BOT DECISIONS AND OUTCOMES (few-shot):\n");
+            for example in &ctx.memory_examples {
+                prompt.push_str("- ");
+                prompt.push_str(example);
+                prompt.push('\n');
+            }
         }
 
         prompt.push_str("\nRespond ONLY with valid JSON:\n");

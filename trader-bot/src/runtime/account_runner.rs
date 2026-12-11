@@ -41,6 +41,9 @@ pub struct AiServices<'a> {
     pub research: Option<&'a ResearchAgent>,
     /// ONNX session, present only when FinBERT initialized
     pub finbert: Option<Arc<FinBertInference>>,
+    /// A real `llm_config` exists (spec: without it the bot trades
+    /// rule-based only and no LLM call is attempted).
+    pub llm_configured: bool,
 }
 
 /// Spawn one GridBot task per enabled instrument. Grid requires the Tinkoff SDK.
@@ -125,12 +128,16 @@ pub fn rule_strategy_kind(account: &AccountConfig) -> Option<StrategyType> {
 }
 
 /// Run one analysis + decision pass over every enabled instrument of an account.
+///
+/// `feed` receives an analysis snapshot per instrument after the decision is
+/// made; `None` (or a contended feed lock) simply skips publishing.
 pub async fn run_ai_account(
     account: &AccountConfig,
     ab: &AccountBroker,
     rt: &mut AccountRuntime,
     svc: &AiServices<'_>,
     regimes: &mut std::collections::HashMap<String, RegimeDetector>,
+    feed: Option<&trader_bot::api::feed::AnalysisFeed>,
 ) -> Result<()> {
     let aid = account.account_id.as_deref().unwrap_or("");
     let starting_balance = ab.broker.balance().await.unwrap_or(0.0);
@@ -147,15 +154,27 @@ pub async fn run_ai_account(
     // for what is actually held. Without this a position closed by a broker-side
     // stop keeps blocking its ticker, and a position opened outside the bot is
     // invisible (so the bot would buy a second one).
-    match ab.broker.portfolio().await {
+    let portfolio_value: Option<f64> = match ab.broker.portfolio().await {
         Ok(p) => {
             for ticker in tracker.sync(&p.positions) {
                 log::info!("[{aid}] {ticker}: no longer held at broker, tracking dropped");
             }
+            Some(p.total_value)
         }
         // Fail closed: keep local state rather than adopting a bogus view.
-        Err(e) => log::warn!("[{aid}] tracker sync skipped, portfolio unavailable: {e}"),
-    }
+        Err(e) => {
+            log::warn!("[{aid}] tracker sync skipped, portfolio unavailable: {e}");
+            None
+        }
+    };
+    // Drawdown against the daily baseline (spec: drawdown near the limit
+    // elevates the risk score). Unknown until the day is anchored.
+    let drawdown_pct = match (rt.day_start, portfolio_value) {
+        (Some((_, day_equity)), Some(value)) if day_equity > 0.0 => {
+            Some((day_equity - value) / day_equity * 100.0)
+        }
+        _ => None,
+    };
 
     // Entries accepted but not yet confirmed filled: resolve them now, because
     // their stops are only placed once the shares actually exist.
@@ -366,6 +385,19 @@ pub async fn run_ai_account(
             current_value: p.current_price * p.quantity as f64,
         });
 
+        // Snapshot without the decision (tech/news/fund move into the context
+        // below); the decision is attached and the snippet published right
+        // after the decision is made.
+        let mut snapshot = trader_bot::api::feed::build_snapshot(
+            &instrument.ticker,
+            current_price,
+            regime,
+            tech.as_ref(),
+            news.as_ref(),
+            fund.as_ref(),
+            None,
+        );
+
         let ctx = DecisionContext {
             ticker: instrument.ticker.clone(),
             company_name: instrument.name.clone(),
@@ -378,6 +410,7 @@ pub async fn run_ai_account(
             risk_config: account.risk_management.clone(),
             max_position_pct: instrument.max_position_pct,
             market_regime: regime,
+            drawdown_pct,
             candles: candles_to_levels(&candles),
             market_research,
         };
@@ -409,6 +442,9 @@ pub async fn run_ai_account(
                     // of failing every tick on a missing FinBERT model.
                     svc.finbert.clone(),
                     0.0,
+                    // Shared decision history: few-shot prompts, win-rate risk
+                    // checks and calibration all read the same records.
+                    rt.agent.memory.clone(),
                 )
             });
             // Sizing cap is per-instrument config; the ensemble state is not.
@@ -420,7 +456,7 @@ pub async fn run_ai_account(
                     hold_decision(&instrument.ticker, current_price, "supervisor error")
                 }
             }
-        } else if llm_config_enabled(account) {
+        } else if llm_config_enabled(account, svc) {
             match agent.make_decision(ctx.clone()).await {
                 Ok(d) => d,
                 Err(e) => {
@@ -444,6 +480,14 @@ pub async fn run_ai_account(
             decision.confidence,
             decision.position_size_pct * 100.0
         );
+
+        // Publish the tick's analysis + decision for the dashboard. Best
+        // effort: a contended feed lock drops the snippet (the next tick
+        // republishes) and never breaks the trading loop.
+        snapshot.decision = Some(trader_bot::api::feed::DecisionSummary::of(&decision));
+        if let Some(feed) = feed {
+            feed.publish(snapshot);
+        }
 
         let min_confidence = account
             .strategy
@@ -594,15 +638,18 @@ pub async fn run_ai_account(
     Ok(())
 }
 
-fn llm_config_enabled(account: &AccountConfig) -> bool {
-    account
-        .strategy
-        .parameters
-        .ai_config
-        .as_ref()
-        .map(|c| c.use_llm)
-        .unwrap_or(false)
-        || account.strategy.strategy == StrategyType::Ai
+fn llm_config_enabled(account: &AccountConfig, svc: &AiServices<'_>) -> bool {
+    // Spec: an account calls the LLM only when it opted in (use_llm) AND a
+    // global llm_config exists. `strategy: "ai"` alone no longer forces LLM
+    // calls against a default-constructed provider.
+    svc.llm_configured
+        && account
+            .strategy
+            .parameters
+            .ai_config
+            .as_ref()
+            .map(|c| c.use_llm)
+            .unwrap_or(false)
 }
 
 async fn get_candles_for_analysis(

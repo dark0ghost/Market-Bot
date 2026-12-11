@@ -51,13 +51,17 @@ pub async fn execute_via_broker(
         Action::Hold => return Ok(None),
     };
     let price = decision.entry_price.unwrap_or(decision.current_price);
-    let qty = calc_order_quantity(
-        &decision.action,
-        balance,
-        price,
-        decision.position_size_pct,
-        decision.current_position,
-    );
+    let qty = match decision.fixed_quantity {
+        // Scheduled strategies trade an exact lot count, not a balance share.
+        Some(fixed) if fixed > 0 => fixed,
+        _ => calc_order_quantity(
+            &decision.action,
+            balance,
+            price,
+            decision.position_size_pct,
+            decision.current_position,
+        ),
+    };
     if qty <= 0 {
         log::warn!(
             "[{}] Skipping order: computed quantity is 0 (balance {:.2}, price {:.2}, size {:.1}%)",
@@ -68,14 +72,27 @@ pub async fn execute_via_broker(
         );
         return Ok(None);
     }
+    // Market orders execute without a price bound; limits carry the entry price.
+    let (order_type, limit_price) = match decision.order_type {
+        OrderType::Market => (OrderType::Market, None),
+        _ => (OrderType::Limit, Some(price)),
+    };
+    // Spec: client_order_id enables duplicate detection — the pipeline
+    // generates one per decision so a broker sees a well-formed id even when
+    // callers have none.
+    let client_order_id = format!(
+        "mb_{}_{}",
+        decision.ticker.to_lowercase(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    );
     let request = OrderRequest {
         instrument: decision.ticker.clone(),
         action: action.clone(),
-        order_type: OrderType::Limit,
+        order_type,
         quantity: qty,
-        price: Some(price),
+        price: limit_price,
         account_id: broker.account_id().to_string(),
-        client_order_id: None,
+        client_order_id: Some(client_order_id),
     };
     let resp = match broker.place_order(request).await {
         Ok(r) => r,
@@ -277,6 +294,8 @@ mod tests {
 
     fn buy_decision(price: f64) -> agent::TradingDecision {
         agent::TradingDecision {
+            order_type: OrderType::Limit,
+            fixed_quantity: None,
             ticker: "SBER".to_string(),
             action: Action::Buy,
             confidence: 0.9,
@@ -294,25 +313,31 @@ mod tests {
 
     #[tokio::test]
     async fn accepted_order_returns_placed() {
-        // Fresh mock has 1_000_000 balance — a small buy fills.
-        let broker: Arc<dyn Broker> = Arc::new(MockBroker::new("test".to_string(), 1_000_000.0));
+        // Fresh mock has 1_000_000 balance — a small buy fills. The market
+        // price sits at the limit, so the mock fills the limit immediately
+        // (price crossing), and stops were placed.
+        let mock = MockBroker::new("test".to_string(), 1_000_000.0);
+        mock.set_price("SBER", 100.0).await;
+        let broker: Arc<dyn Broker> = Arc::new(mock);
         let res = execute_via_broker(&broker, &buy_decision(100.0), 1_000_000.0)
             .await
             .expect("fills");
         let placed = res.expect("Some(PlacedOrder)");
         assert!(!placed.order_id.is_empty());
         assert!(placed.quantity > 0);
-        // The mock fills limit orders immediately, so stops were placed.
         assert!(placed.filled);
     }
 
     #[tokio::test]
     async fn rejected_order_returns_err() {
-        // Mock balance 1.0: any sized buy (10% of the caller's balance at
-        // price 100 → qty ≥ 1, cost ≥ 100) exceeds the mock's balance →
-        // Rejected. The caller must learn about it, not record a phantom.
+        // Mock balance 1.0: a market buy (qty ≥ 1, cost ≥ 100) exceeds the
+        // mock's balance → Rejected. The caller must learn about it, not
+        // record a phantom. (Limits would only rest, so this is a market
+        // decision.)
         let broker: Arc<dyn Broker> = Arc::new(MockBroker::new("test".to_string(), 1.0));
-        let res = execute_via_broker(&broker, &buy_decision(100.0), 1_000_000.0).await;
+        let mut decision = buy_decision(100.0);
+        decision.order_type = OrderType::Market;
+        let res = execute_via_broker(&broker, &decision, 1_000_000.0).await;
         assert!(res.is_err());
     }
 
@@ -356,7 +381,9 @@ mod tests {
 
     #[tokio::test]
     async fn close_sells_a_held_long() {
-        let broker: Arc<dyn Broker> = Arc::new(MockBroker::new("test".to_string(), 1_000_000.0));
+        let mock = MockBroker::new("test".to_string(), 1_000_000.0);
+        mock.set_price("SBER", 100.0).await;
+        let broker: Arc<dyn Broker> = Arc::new(mock);
         execute_via_broker(&broker, &buy_decision(100.0), 1_000_000.0)
             .await
             .unwrap()

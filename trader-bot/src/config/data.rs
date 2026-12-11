@@ -37,6 +37,18 @@ pub struct PerplexicaConfig {
     /// it on when an external MCP agent has to reach Perplexica too.
     #[serde(default)]
     pub use_mcp: bool,
+    /// Directory for `ResearchReport` JSON files (plan 08). Default: the
+    /// `memory_path` directory of the first account that has one; `None`
+    /// keeps reports in memory only.
+    #[serde(default)]
+    pub research_dir: Option<String>,
+    /// Beyond this age a stored report counts as absent (minutes).
+    #[serde(default = "default_report_max_age_minutes")]
+    pub report_max_age_minutes: u64,
+}
+
+fn default_report_max_age_minutes() -> u64 {
+    24 * 60
 }
 
 fn default_perplexica_url() -> String {
@@ -206,6 +218,17 @@ pub struct StrategyParameters {
     /// with weight 1.0; empty means all default strategies vote equally.
     #[serde(default)]
     pub multi_strategies: std::collections::HashMap<String, f64>,
+    /// Indicator setup for the momentum strategy; absent = spec defaults.
+    #[serde(default)]
+    pub momentum_config: Option<crate::strategy::momentum::MomentumConfig>,
+    /// Band/threshold setup for the mean-reversion strategy; absent = spec
+    /// defaults.
+    #[serde(default)]
+    pub mean_reversion_config: Option<crate::strategy::mean_reversion::MeanReversionConfig>,
+    /// Schedule for the interval strategy (interval_seconds, action, quantity,
+    /// order_type, instrument).
+    #[serde(default)]
+    pub interval_config: Option<crate::strategy::interval::IntervalConfig>,
 }
 
 /// Grid strategy configuration

@@ -90,6 +90,7 @@ fn to_response(st: McpOrderState, message: &str) -> Option<OrderResponse> {
         }
     };
     Some(OrderResponse {
+        commission: 0.0,
         order_id: st.order_id,
         client_order_id: st.order.client_order_id,
         // Bare ticker, same key as positions and every other broker.
@@ -186,6 +187,14 @@ impl Broker for FinamMcpBroker {
         let order_type = match request.order_type {
             OrderType::Limit => "ORDER_TYPE_LIMIT",
             OrderType::Market => "ORDER_TYPE_MARKET",
+            // Stop execution is carried by `place_stop_order` (stop_condition
+            // in a separate tool call), not by a plain order.
+            OrderType::Stop | OrderType::StopLimit => {
+                return Err(anyhow::anyhow!(
+                    "OrderType::{:?} is not a plain order: use place_stop_order",
+                    request.order_type
+                ));
+            }
         };
         let st = self
             .place(json!({
@@ -199,6 +208,7 @@ impl Broker for FinamMcpBroker {
             }))
             .await?;
         Ok(OrderResponse {
+            commission: 0.0,
             order_id: st.order_id,
             client_order_id: request.client_order_id,
             instrument: request.instrument,
@@ -216,6 +226,7 @@ impl Broker for FinamMcpBroker {
     async fn place_stop_order(&self, request: StopOrderRequest) -> Result<OrderResponse> {
         let st = self.place(stop_order(&request)).await?;
         Ok(OrderResponse {
+            commission: 0.0,
             order_id: st.order_id,
             client_order_id: st.order.client_order_id,
             instrument: request.instrument,

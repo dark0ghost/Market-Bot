@@ -4,6 +4,7 @@ use crate::analysis::{
     TechnicalAnalysis, Trend,
 };
 use crate::config::RiskManagementConfig;
+use crate::core::OrderType;
 use crate::mcp::llm_provider::LlmProvider;
 use crate::mcp::ollama::OllamaProvider;
 use anyhow::Result;
@@ -53,6 +54,14 @@ pub struct TradingDecision {
     pub time_horizon: TimeHorizon,
     pub current_position: Option<i32>, // Current position in lots (for Sell)
     pub current_price: f64,            // Current instrument price
+    /// How to execute: `Limit` at `entry_price` (default) or `Market`. Comes
+    /// from strategies that schedule fixed actions (interval).
+    #[serde(default)]
+    pub order_type: OrderType,
+    /// Exact lot count to trade, bypassing balance-based sizing (interval
+    /// config: "each interval order is for N lots").
+    #[serde(default)]
+    pub fixed_quantity: Option<i32>,
 }
 
 /// Action type
@@ -85,9 +94,13 @@ pub struct DecisionContext {
     pub risk_config: Option<RiskManagementConfig>,
     pub max_position_pct: f64,
     pub market_regime: MarketRegime,
+    /// Current account drawdown in percent against the daily baseline, when
+    /// known; feeds the risk agent's drawdown check.
+    pub drawdown_pct: Option<f64>,
     pub candles: Vec<crate::client::order_book::OrderBookLevel>,
-    /// Merged Perplexica research (company info, news, analyst ratings)
-    pub market_research: Option<String>,
+    /// Merged Perplexica research (company info, news, analyst ratings) as a
+    /// typed report (plan 08); the prompt renders `report.prompt_text()`.
+    pub market_research: Option<crate::agent::research_report::ResearchReport>,
 }
 
 /// Current position
@@ -303,6 +316,8 @@ impl TradingAgent {
         let current_position = context.current_position.as_ref().map(|p| p.quantity);
 
         let decision = TradingDecision {
+            order_type: OrderType::Limit,
+            fixed_quantity: None,
             ticker: context.ticker,
             action,
             confidence,
@@ -485,7 +500,7 @@ impl TradingAgent {
         // the FinBERT signal and the web context together.
         if let Some(research) = &context.market_research {
             prompt.push_str("MARKET RESEARCH (Perplexica):\n");
-            prompt.push_str(research);
+            prompt.push_str(research.prompt_text());
             prompt.push_str("\n\n");
         }
 
@@ -671,6 +686,8 @@ impl TradingAgent {
         let current_position = context.current_position.as_ref().map(|p| p.quantity);
 
         Ok(TradingDecision {
+            order_type: OrderType::Limit,
+            fixed_quantity: None,
             ticker: context.ticker.clone(),
             action,
             confidence,
@@ -818,6 +835,7 @@ mod tests {
 
     fn context_basic(ticker: &str, price: f64) -> DecisionContext {
         DecisionContext {
+            drawdown_pct: None,
             ticker: ticker.to_string(),
             company_name: "Test Co".to_string(),
             current_price: price,
@@ -838,7 +856,13 @@ mod tests {
     fn prompt_includes_market_research_section_when_present() {
         let agent = make_mock_agent("{}");
         let mut ctx = context_basic("SBER", 100.0);
-        ctx.market_research = Some("Company X beat earnings estimates.".to_string());
+        ctx.market_research = Some(
+            crate::agent::research_report::ResearchReport::from_legacy_text(
+                "SBER",
+                "Company X beat earnings estimates.",
+                &[],
+            ),
+        );
 
         let prompt = agent.build_decision_prompt(&ctx);
         assert!(prompt.contains("MARKET RESEARCH (Perplexica):"));
@@ -1035,6 +1059,7 @@ mod tests {
         let json = r#"{"action":"SELL","confidence":0.6,"entry_price":null,"position_size_pct":0.0,"stop_loss":null,"take_profit":null,"rationale":"Take profit","risks":[],"time_horizon":"SHORT"}"#;
         let agent = make_mock_agent(json);
         let ctx = DecisionContext {
+            drawdown_pct: None,
             current_position: Some(CurrentPosition {
                 quantity: 42,
                 average_price: 90.0,
@@ -1097,6 +1122,7 @@ mod tests {
     async fn support_four_percent_away_in_sideways_does_not_buy() {
         let agent = make_mock_agent("{}");
         let ctx = DecisionContext {
+            drawdown_pct: None,
             technical_analysis: Some(tech(
                 Trend::Sideways,
                 Recommendation::Hold,
@@ -1115,6 +1141,7 @@ mod tests {
     async fn support_without_oversold_rsi_does_not_buy() {
         let agent = make_mock_agent("{}");
         let ctx = DecisionContext {
+            drawdown_pct: None,
             technical_analysis: Some(tech(
                 Trend::Sideways,
                 Recommendation::Hold,
@@ -1132,6 +1159,7 @@ mod tests {
     async fn support_with_oversold_rsi_buys() {
         let agent = make_mock_agent("{}");
         let ctx = DecisionContext {
+            drawdown_pct: None,
             technical_analysis: Some(tech(
                 Trend::Sideways,
                 Recommendation::Hold,
@@ -1150,11 +1178,13 @@ mod tests {
     async fn negative_news_is_directional() {
         let agent = make_mock_agent("{}");
         let buy = |n| DecisionContext {
+            drawdown_pct: None,
             news_sentiment: Some(news(n)),
             technical_analysis: Some(tech(Trend::Bullish, Recommendation::Buy, Some(50.0), 90.0)),
             ..context_basic("SBER", 100.0)
         };
         let sell = |n| DecisionContext {
+            drawdown_pct: None,
             news_sentiment: Some(news(n)),
             technical_analysis: Some(tech(Trend::Bearish, Recommendation::Sell, Some(50.0), 90.0)),
             ..context_basic("SBER", 100.0)
@@ -1199,6 +1229,7 @@ mod tests {
     async fn decisions_are_recorded_only_on_record_accepted() {
         let agent = make_mock_agent("{}");
         let ctx = DecisionContext {
+            drawdown_pct: None,
             technical_analysis: Some(tech(Trend::Bullish, Recommendation::Buy, Some(50.0), 90.0)),
             ..context_basic("SBER", 100.0)
         };

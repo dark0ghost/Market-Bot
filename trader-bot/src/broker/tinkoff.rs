@@ -678,6 +678,14 @@ impl Broker for TinkoffBroker {
         let tinkoff_order_type = match request.order_type {
             crate::core::OrderType::Limit => t_invest_sdk::api::OrderType::Limit,
             crate::core::OrderType::Market => t_invest_sdk::api::OrderType::Market,
+            // Stop execution is carried by `place_stop_order` (its parameters
+            // live in `StopOrderRequest`), not by a plain order.
+            crate::core::OrderType::Stop | crate::core::OrderType::StopLimit => {
+                return Err(anyhow::anyhow!(
+                    "OrderType::{:?} is not a plain order: use place_stop_order",
+                    request.order_type
+                ));
+            }
         };
 
         // Quantize the limit price to the instrument's min price step so the
@@ -718,6 +726,7 @@ impl Broker for TinkoffBroker {
         let filled_shares = r.lots_executed as i32 * specs.lot_size;
 
         Ok(OrderResponse {
+            commission: 0.0,
             order_id: r.order_id,
             client_order_id: Some(client_order_id),
             instrument: request.instrument,
@@ -787,6 +796,7 @@ impl Broker for TinkoffBroker {
                     1
                 });
             orders.push(OrderResponse {
+                commission: 0.0,
                 order_id: o.order_id.clone(),
                 client_order_id: (!o.order_request_id.is_empty())
                     .then(|| o.order_request_id.clone()),
@@ -894,6 +904,7 @@ impl Broker for TinkoffBroker {
         let r = response.into_inner();
 
         Ok(OrderResponse {
+            commission: 0.0,
             order_id: r.stop_order_id,
             client_order_id: Some(client_order_id),
             instrument: request.instrument,

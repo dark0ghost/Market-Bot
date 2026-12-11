@@ -676,7 +676,7 @@ impl Broker for FinamBroker {
     }
 
     fn broker_kind(&self) -> BrokerKind {
-        BrokerKind::Other("finam".to_string())
+        BrokerKind::Finam
     }
 
     async fn candles(
@@ -729,6 +729,14 @@ impl Broker for FinamBroker {
         let order_type = match request.order_type {
             OrderType::Limit => "ORDER_TYPE_LIMIT",
             OrderType::Market => "ORDER_TYPE_MARKET",
+            // Stop execution is carried by the separate stop-order API
+            // (`ORDER_TYPE_STOP_LIMIT` + stop_condition), not by this mapping.
+            OrderType::Stop | OrderType::StopLimit => {
+                return Err(anyhow::anyhow!(
+                    "OrderType::{:?} is not a plain order: use place_stop_order",
+                    request.order_type
+                ));
+            }
         };
 
         let mut req = FinamPlaceOrderRequest {
@@ -756,6 +764,7 @@ impl Broker for FinamBroker {
         let status = map_order_status(resp.status.as_deref());
 
         Ok(OrderResponse {
+            commission: 0.0,
             order_id: resp.order_id.unwrap_or_default(),
             client_order_id: request.client_order_id,
             instrument: request.instrument,
@@ -781,6 +790,7 @@ impl Broker for FinamBroker {
         let resp: FinamPlaceOrderResponse = self.post_authed(&url, &req).await?.json().await?;
 
         Ok(OrderResponse {
+            commission: 0.0,
             order_id: resp.order_id.unwrap_or_default(),
             client_order_id: req.client_order_id.clone(),
             instrument: request.instrument,
@@ -806,7 +816,7 @@ impl Broker for FinamBroker {
         Ok(())
     }
 
-    async fn get_orders(&self, _instrument: Option<&str>) -> Result<Vec<OrderResponse>> {
+    async fn get_orders(&self, instrument_arg: Option<&str>) -> Result<Vec<OrderResponse>> {
         let url = format!("{}/v1/accounts/{}/orders", self.base_url, self.account_id);
 
         let resp: FinamOrdersListResponse = self.get_authed(&url).await?.json().await?;
@@ -829,11 +839,19 @@ impl Broker for FinamBroker {
                         return None;
                     }
                 };
+                let instrument = symbol_to_figi(o.symbol.as_deref().unwrap_or(""));
+                // Spec (broker-agnostic): filter by instrument when asked.
+                if let Some(ticker) = instrument_arg
+                    && bare_ticker(&instrument) != bare_ticker(ticker)
+                {
+                    return None;
+                }
                 let executed = parse_decimal(&st.executed_quantity).unwrap_or(0.0) as i32;
                 Some(OrderResponse {
+                    commission: 0.0,
                     order_id: st.order_id.clone().unwrap_or_default(),
                     client_order_id: o.client_order_id.clone(),
-                    instrument: symbol_to_figi(o.symbol.as_deref().unwrap_or("")),
+                    instrument,
                     action,
                     quantity: parse_decimal(&o.quantity).unwrap_or(0.0) as i32,
                     filled_quantity: executed,

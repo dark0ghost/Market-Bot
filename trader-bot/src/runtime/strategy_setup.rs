@@ -39,11 +39,36 @@ pub fn create_strategy(account: &AccountConfig, agent: Arc<TradingAgent>) -> Box
                 .unwrap_or_default();
             Box::new(AiStrategy::new(aid, ai_cfg, agent))
         }
-        StrategyType::Momentum => Box::new(MomentumStrategy::new(interval_size, quantity_limit)),
-        StrategyType::MeanReversion => {
-            Box::new(MeanReversionStrategy::new(interval_size, quantity_limit))
+        StrategyType::Momentum => {
+            let cfg = account
+                .strategy
+                .parameters
+                .momentum_config
+                .clone()
+                .unwrap_or_default();
+            Box::new(MomentumStrategy::with_config(
+                cfg,
+                interval_size,
+                quantity_limit,
+            ))
         }
-        StrategyType::Interval => Box::new(IntervalStrategy::new(interval_size, quantity_limit)),
+        StrategyType::MeanReversion => {
+            let cfg = account
+                .strategy
+                .parameters
+                .mean_reversion_config
+                .clone()
+                .unwrap_or_default();
+            Box::new(MeanReversionStrategy::with_config(
+                cfg,
+                interval_size,
+                quantity_limit,
+            ))
+        }
+        StrategyType::Interval => match account.strategy.parameters.interval_config.clone() {
+            Some(cfg) => Box::new(IntervalStrategy::with_config(cfg)),
+            None => Box::new(IntervalStrategy::new(interval_size, quantity_limit)),
+        },
         StrategyType::Multi => Box::new(MultiStrategy::default_set(
             interval_size,
             quantity_limit,

@@ -383,19 +383,35 @@ impl GridExecutor {
         // Add to filled
         state.filled_orders.push(level_index);
 
-        // Place the opposite order at the same price. Resolve the level first so
-        // the `grid_state` borrow ends before `place_grid_order` takes `&mut self`.
+        // Place the opposite order one level over: a filled Buy sells a step
+        // up, a filled Sell buys a step down (spec: rebalancing on fills).
+        // Resolve the levels first so the `grid_state` borrow ends before
+        // `place_grid_order` takes `&mut self`.
         let levels = self.grid_strategy.calculate_grid_levels();
-        let opposite_level = self
-            .grid_strategy
-            .get_level_by_index(&levels, level_index)
-            .map(|level| GridLevel {
-                price: level.price, // Same price
-                order_type: match level.order_type {
-                    OrderSide::Buy => OrderSide::Sell,
-                    OrderSide::Sell => OrderSide::Buy,
-                },
-                level_index: level.level_index + 1000, // Unique index
+        let opposite_level = levels
+            .iter()
+            .enumerate()
+            .find(|(_, l)| l.level_index == level_index)
+            .and_then(|(idx, filled_level)| {
+                // Neighbor one price step over; at the grid edge the opposite
+                // order stays on the same level (nothing beyond the edge).
+                // Defensive `or`: fills only land on levels matching their
+                // side, so a Sell at index 0 (no lower neighbor) cannot occur.
+                let neighbor = match filled_level.order_type {
+                    OrderSide::Buy => levels.get(idx + 1),
+                    OrderSide::Sell => idx
+                        .checked_sub(1)
+                        .and_then(|i| levels.get(i))
+                        .or(Some(filled_level)),
+                };
+                neighbor.map(|l| GridLevel {
+                    price: l.price,
+                    order_type: match filled_level.order_type {
+                        OrderSide::Buy => OrderSide::Sell,
+                        OrderSide::Sell => OrderSide::Buy,
+                    },
+                    level_index: l.level_index + 1000, // Unique index
+                })
             });
         let Some(opposite_level) = opposite_level else {
             return Ok(());
@@ -884,5 +900,81 @@ mod tests {
             check_level(&OrderAction::Buy, -1.0, &snap(0.0, 0, 0.0), 0.0, 0.0, None),
             PreTradeCheck::Reject(_)
         ));
+    }
+
+    #[test]
+    fn opposite_order_sits_on_the_adjacent_level() {
+        // Spec: buy fill at level i → sell at level i+1 (one step up);
+        // sell fill → buy at level i-1 (one step down).
+        let config = GridConfig {
+            lower_price: 100.0,
+            upper_price: 200.0,
+            grid_levels: 11, // step 10: 100, 110, ..., 200
+            order_size: 10,
+            grid_ratio: 0.5, // 5 buy levels below, 6 sell levels above
+        };
+        let strategy = GridStrategy::new(config);
+        let levels = strategy.calculate_grid_levels();
+        assert!(levels.len() >= 11);
+
+        // Buy fill at level 2 (price 120) → sell at level 3 (price 130).
+        let (idx, filled) = levels
+            .iter()
+            .enumerate()
+            .find(|(_, l)| l.level_index == 2)
+            .expect("level 2 exists");
+        let neighbor = match filled.order_type {
+            OrderSide::Buy => levels.get(idx + 1),
+            OrderSide::Sell => idx.checked_sub(1).and_then(|i| levels.get(i)),
+        }
+        .expect("neighbor exists mid-grid");
+        assert_eq!(neighbor.price, 130.0, "one step up from 120");
+
+        // Sell fill at the bottom sell level → buy one step down.
+        let sell_level = levels
+            .iter()
+            .find(|l| l.order_type == OrderSide::Sell)
+            .unwrap();
+        let (sidx, _) = levels
+            .iter()
+            .enumerate()
+            .find(|(_, l)| l.level_index == sell_level.level_index)
+            .unwrap();
+        let neighbor = levels.get(sidx - 1).expect("buy level below");
+        assert!(neighbor.price < sell_level.price, "one step down");
+    }
+
+    #[test]
+    fn needs_rebalance_when_price_leaves_grid_bounds() {
+        // Spec: recenter when the price moves outside [lower, upper], even
+        // without a 2% move.
+        let config = GridConfig {
+            lower_price: 100.0,
+            upper_price: 200.0,
+            grid_levels: 11,
+            order_size: 10,
+            grid_ratio: 0.5,
+        };
+        let strategy = GridStrategy::new(config);
+        let state = GridState {
+            ticker: "TINK".to_string(),
+            figi: "BBG000B9XRY4".to_string(),
+            levels: vec![],
+            active_orders: vec![],
+            filled_orders: vec![],
+            current_price: 150.0,
+        };
+        assert!(
+            strategy.needs_rebalance(&state, 95.0, 0.5),
+            "below the lower bound → recenter despite the small move"
+        );
+        assert!(
+            strategy.needs_rebalance(&state, 205.0, 0.5),
+            "above the upper bound → recenter"
+        );
+        assert!(
+            !strategy.needs_rebalance(&state, 152.0, 0.5),
+            "inside bounds with a small move → no rebalance"
+        );
     }
 }

@@ -413,6 +413,7 @@ mod end_to_end {
 
     fn base_context() -> DecisionContext {
         DecisionContext {
+            drawdown_pct: None,
             ticker: "SBER".to_string(),
             company_name: "Sberbank".to_string(),
             current_price: 250.0,
@@ -513,7 +514,13 @@ mod end_to_end {
         .unwrap();
 
         let mut ctx = base_context();
-        ctx.market_research = Some("Analysts expect a strong Q3 for Sberbank.".to_string());
+        ctx.market_research = Some(
+            trader_bot::agent::research_report::ResearchReport::from_legacy_text(
+                "SBER",
+                "Analysts expect a strong Q3 for Sberbank.",
+                &[],
+            ),
+        );
 
         let decision = agent.make_decision(ctx).await.unwrap();
         assert_eq!(decision.action, Action::Hold);
@@ -561,6 +568,7 @@ mod end_to_end {
         });
 
         let weak_proposal = AnalystProposal {
+            predictors: Vec::new(),
             action: Action::Buy,
             confidence: 0.1,
             conviction: 0.1,

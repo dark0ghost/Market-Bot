@@ -26,6 +26,69 @@ use runtime::broker_setup::{AccountBroker, init_broker};
 use runtime::strategy_setup::create_strategy;
 use trader_bot::execution::PositionTracker;
 
+/// Research report storage per plan 08 stage 0: `[perplexica].research_dir`
+/// wins, otherwise the directory of the first account's `memory_path`.
+fn build_research_store(
+    config: &TradingConfig,
+) -> Option<trader_bot::agent::research_report::ResearchStore> {
+    use std::time::Duration;
+    use trader_bot::agent::research_report::ResearchStore;
+
+    let cfg = config.perplexica.as_ref()?;
+    let dir: String = match &cfg.research_dir {
+        Some(dir) => dir.clone(),
+        None => {
+            let memory_path = config.accounts.iter().find_map(|a| {
+                a.strategy
+                    .parameters
+                    .ai_config
+                    .as_ref()
+                    .and_then(|c| c.memory_path.clone())
+            })?;
+            let parent = std::path::Path::new(&memory_path)
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_default();
+            parent.to_string_lossy().into_owned()
+        }
+    };
+    if dir.is_empty() {
+        return None;
+    }
+    Some(ResearchStore::new(
+        dir,
+        Duration::from_secs(cfg.ttl_minutes * 60),
+        Duration::from_secs(cfg.report_max_age_minutes * 60),
+    ))
+}
+
+/// Human-readable description of where reports go, for the startup log.
+fn store_dir_description(config: &TradingConfig) -> String {
+    config
+        .perplexica
+        .as_ref()
+        .and_then(|p| p.research_dir.clone())
+        .unwrap_or_else(|| {
+            config
+                .accounts
+                .iter()
+                .find_map(|a| {
+                    a.strategy
+                        .parameters
+                        .ai_config
+                        .as_ref()
+                        .and_then(|c| c.memory_path.clone())
+                })
+                .map(|m| {
+                    std::path::Path::new(&m)
+                        .parent()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| m.clone())
+                })
+                .unwrap_or_else(|| "<memory_path dir>".to_string())
+        })
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     // ── 0. Logger ─────────────────────────────────────────────────────
@@ -137,6 +200,20 @@ async fn main() -> Result<()> {
             } else {
                 ResearchAgent::new(cfg)
             };
+            // Plan 08 stage 0: persist reports as JSON per ticker. Default
+            // directory — the memory_path directory of the first account
+            // that configures one.
+            let store = build_research_store(&config);
+            let agent = match store {
+                Some(store) => {
+                    log::info!(
+                        "Market research: reports stored in {}",
+                        store_dir_description(&config)
+                    );
+                    agent.with_store(store)
+                }
+                None => agent,
+            };
             Some(Arc::new(agent))
         }
         (None, true) => {
@@ -239,6 +316,9 @@ async fn main() -> Result<()> {
     // Shared global pause flag: the dashboard toggles it and the account loop
     // below skips ticks while it is set.
     let trading_paused = Arc::new(AtomicBool::new(false));
+    // Latest per-ticker analysis snapshots; published every tick even when the
+    // dashboard is off (an unread feed costs one short lock per instrument).
+    let analysis_feed = api::feed::AnalysisFeed::new();
     if let Some(dash) = &config.dashboard
         && dash.enabled
     {
@@ -246,11 +326,18 @@ async fn main() -> Result<()> {
             .iter()
             .map(|(_, ab)| ab.broker.clone())
             .collect();
+        // Decision histories for `/api/decisions`: the same Arc memories the
+        // agents keep writing through after they move into the account loop.
+        let decisions: Vec<Arc<std::sync::RwLock<trader_bot::agent::DecisionMemory>>> =
+            agents.iter().flatten().map(|a| a.memory.clone()).collect();
         let state = Arc::new(api::AppState {
             brokers,
             strategies: strategy_registry,
             trading_paused: trading_paused.clone(),
             started_at: std::time::Instant::now(),
+            decisions,
+            analysis: analysis_feed.clone(),
+            mode: format!("{:?}", config.mode).to_lowercase(),
         });
         let port = dash.port;
         let host = dash.host.clone();
@@ -272,6 +359,7 @@ async fn main() -> Result<()> {
         model_name: &model_name,
         research: research_agent.as_deref(),
         finbert: finbert_inference.clone(),
+        llm_configured: config.llm_config.is_some(),
     };
     // One Ctrl+C watcher for the whole process, fanned out to the account loop
     // and every GridBot via a watch channel.
@@ -363,8 +451,15 @@ async fn main() -> Result<()> {
                 if trading_paused.load(std::sync::atomic::Ordering::SeqCst) {
                     continue;
                 }
-                if let Err(e) =
-                    run_ai_account(account, account_broker, rt, &services, &mut regimes).await
+                if let Err(e) = run_ai_account(
+                    account,
+                    account_broker,
+                    rt,
+                    &services,
+                    &mut regimes,
+                    Some(&analysis_feed),
+                )
+                .await
                 {
                     log::error!("[{}] Account tick failed: {}", aid, e);
                 }

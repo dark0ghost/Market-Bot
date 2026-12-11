@@ -142,6 +142,7 @@ impl Broker for ReplayBroker {
             }
         }
         Ok(OrderResponse {
+            commission: fee,
             order_id: format!("replay_{}", s.cursor),
             client_order_id: request.client_order_id,
             instrument: request.instrument,

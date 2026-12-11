@@ -228,6 +228,7 @@ mod tests {
     async fn test_rule_based_buy_signal() {
         let agent = make_agent();
         let ctx = DecisionContext {
+            drawdown_pct: None,
             ticker: "SBER".to_string(),
             company_name: "Sberbank".to_string(),
             current_price: 100.0,
@@ -304,6 +305,7 @@ mod tests {
     async fn test_rule_based_sell_signal() {
         let agent = make_agent();
         let ctx = DecisionContext {
+            drawdown_pct: None,
             ticker: "SBER".to_string(),
             company_name: "Sberbank".to_string(),
             current_price: 250.0,
@@ -376,6 +378,7 @@ mod tests {
     async fn test_rule_based_hold_signal() {
         let agent = make_agent();
         let ctx = DecisionContext {
+            drawdown_pct: None,
             ticker: "TTECH".to_string(),
             company_name: "T-Technologies".to_string(),
             current_price: 100.0,
@@ -452,6 +455,7 @@ mod tests {
     async fn test_rule_based_strong_buy_overrides_hold() {
         let agent = make_agent();
         let ctx = DecisionContext {
+            drawdown_pct: None,
             ticker: "T".to_string(),
             company_name: "T-Technologies".to_string(),
             current_price: 100.0,
@@ -496,6 +500,7 @@ mod tests {
     async fn test_position_size_calculation() {
         let agent = make_agent();
         let ctx = DecisionContext {
+            drawdown_pct: None,
             ticker: "TEST".to_string(),
             company_name: "Test".to_string(),
             current_price: 100.0,
@@ -530,6 +535,7 @@ mod tests {
     async fn test_stop_loss_take_profit_levels() {
         let agent = make_agent();
         let ctx = DecisionContext {
+            drawdown_pct: None,
             ticker: "SBER".to_string(),
             company_name: "Sberbank".to_string(),
             current_price: 100.0,
@@ -607,6 +613,7 @@ mod tests {
     async fn test_decision_scoring_confidence_bounds() {
         let agent = make_agent();
         let ctx = DecisionContext {
+            drawdown_pct: None,
             ticker: "TEST".to_string(),
             company_name: "Test".to_string(),
             current_price: 50.0,

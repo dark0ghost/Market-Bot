@@ -3,7 +3,7 @@
 
 use trader_bot::agent::multi_agent::SupervisorDecision;
 use trader_bot::agent::{self, Action, DecisionContext};
-use trader_bot::core::{OrderAction, Signal};
+use trader_bot::core::{OrderAction, OrderType, Signal};
 
 /// Turn a rule-based strategy [`Signal`] into the pipeline's `TradingDecision`.
 ///
@@ -29,6 +29,21 @@ pub fn signal_to_decision(ctx: &DecisionContext, signal: &Signal) -> agent::Trad
         Action::Buy => (positive(price, 1.0 - sl_pct), positive(price, 1.0 + tp_pct)),
         _ => (positive(price, 1.0 + sl_pct), positive(price, 1.0 - tp_pct)),
     };
+    // Scheduled strategies (interval) carry an explicit order type and a fixed
+    // lot count in the signal metadata; ordinary strategies keep the defaults.
+    let order_type = signal
+        .metadata
+        .get("order_type")
+        .map(|v| match v.as_str() {
+            "Market" => OrderType::Market,
+            _ => OrderType::Limit,
+        })
+        .unwrap_or_default();
+    let fixed_quantity = signal
+        .metadata
+        .get("quantity")
+        .and_then(|v| v.parse::<i32>().ok())
+        .filter(|q| *q > 0);
 
     agent::TradingDecision {
         ticker: signal.ticker.clone(),
@@ -46,6 +61,8 @@ pub fn signal_to_decision(ctx: &DecisionContext, signal: &Signal) -> agent::Trad
         time_horizon: agent::TimeHorizon::Short,
         current_position: ctx.current_position.as_ref().map(|p| p.quantity),
         current_price: ctx.current_price,
+        order_type,
+        fixed_quantity,
     }
 }
 
@@ -73,6 +90,8 @@ pub fn supervisor_decision_to_trading(
     };
 
     agent::TradingDecision {
+        order_type: OrderType::Limit,
+        fixed_quantity: None,
         ticker: ctx.ticker.clone(),
         action: sd.action,
         confidence: sd.confidence,
@@ -101,6 +120,7 @@ mod tests {
     #[test]
     fn signal_levels_treat_config_as_percents() {
         let ctx = DecisionContext {
+            drawdown_pct: None,
             ticker: "SBER".into(),
             company_name: "Sberbank".into(),
             current_price: 100.0,

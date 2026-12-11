@@ -2,7 +2,7 @@ pub mod ai;
 pub mod grid;
 pub mod grid_bot;
 pub mod grid_executor;
-mod interval;
+pub mod interval;
 pub mod mean_reversion;
 pub mod momentum;
 pub mod multi;

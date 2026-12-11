@@ -1,6 +1,7 @@
 //! Pure functions for converting a decision into an order quantity.
 
 use trader_bot::agent::{self, Action};
+use trader_bot::core::OrderType;
 
 /// Convert a decision into an order quantity (in units/lots).
 ///
@@ -55,6 +56,8 @@ pub fn hold_decision(ticker: &str, current_price: f64, rationale: &str) -> agent
         time_horizon: agent::TimeHorizon::Medium,
         current_position: None,
         current_price,
+        order_type: OrderType::Limit,
+        fixed_quantity: None,
     }
 }
 

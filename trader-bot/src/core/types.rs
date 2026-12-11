@@ -137,6 +137,18 @@ pub enum OrderAction {
 pub enum OrderType {
     Limit,
     Market,
+    /// Trigger at a stop price (execute via `Broker::place_stop_order`).
+    Stop,
+    /// Trigger at a stop price, then fill as a limit order.
+    StopLimit,
+}
+
+impl Default for OrderType {
+    /// Plain limit orders are the safe default everywhere (execution needs a
+    /// price bound).
+    fn default() -> Self {
+        OrderType::Limit
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -197,6 +209,10 @@ pub struct OrderResponse {
     pub status: OrderStatus,
     pub created_at: DateTime<Utc>,
     pub message: String,
+    /// Executed commission in account currency; brokers that do not report it
+    /// in the order response set 0.0 (backtest computes its own).
+    #[serde(default)]
+    pub commission: f64,
 }
 
 // ─── Portfolio Types ─────────────────────────────────────────────────
@@ -247,6 +263,7 @@ pub struct PortfolioView {
 pub enum BrokerKind {
     Tinkoff,
     Mock,
+    Finam,
     Alor,
     Binance,
     ByBit,
@@ -259,6 +276,7 @@ impl BrokerKind {
         match self {
             BrokerKind::Tinkoff => Cow::Borrowed("tinkoff"),
             BrokerKind::Mock => Cow::Borrowed("mock"),
+            BrokerKind::Finam => Cow::Borrowed("finam"),
             BrokerKind::Alor => Cow::Borrowed("alor"),
             BrokerKind::Binance => Cow::Borrowed("binance"),
             BrokerKind::ByBit => Cow::Borrowed("bybit"),
@@ -336,8 +354,9 @@ mod tests {
     fn broker_kind_as_str_covers_custom_variant() {
         assert_eq!(BrokerKind::Tinkoff.as_str(), "tinkoff");
         assert_eq!(BrokerKind::Mock.as_str(), "mock");
+        assert_eq!(BrokerKind::Finam.as_str(), "finam");
         assert_eq!(BrokerKind::InteractiveBrokers.as_str(), "ib");
-        assert_eq!(BrokerKind::Other("finam".into()).as_str(), "finam");
+        assert_eq!(BrokerKind::Other("custom".into()).as_str(), "custom");
     }
 
     #[test]

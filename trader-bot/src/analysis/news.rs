@@ -304,7 +304,7 @@ fn parse_rss(xml: &str, source: &str) -> Vec<NewsArticle> {
             }
             Ok(Event::Text(t)) => {
                 if element.is_some() {
-                    let text = t.unescape().unwrap_or_default().to_string();
+                    let text = t.xml10_content().unwrap_or_default().to_string();
                     match element.as_deref() {
                         Some("title") => cur.title.push_str(&text),
                         Some("link") => {

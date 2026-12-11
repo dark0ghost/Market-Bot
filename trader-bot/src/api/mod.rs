@@ -1,3 +1,4 @@
+pub mod feed;
 pub mod routes;
 
 use axum::extract::Request;
@@ -8,8 +9,10 @@ use axum::{Router, routing::get};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::agent::DecisionMemory;
 use crate::core::Broker;
 use crate::strategy::registry::StrategyRegistry;
+use feed::AnalysisFeed;
 
 /// Shared application state for the API.
 pub struct AppState {
@@ -18,6 +21,12 @@ pub struct AppState {
     /// Global trading pause flag. When `true`, the account loop skips ticks.
     pub trading_paused: Arc<AtomicBool>,
     pub started_at: std::time::Instant,
+    /// Agent decision memories; `/api/decisions` merges their recent records.
+    pub decisions: Vec<Arc<std::sync::RwLock<DecisionMemory>>>,
+    /// Latest per-ticker analysis snapshots published by the account runner.
+    pub analysis: Arc<AnalysisFeed>,
+    /// Working mode ("sandbox" / "production") as configured.
+    pub mode: String,
 }
 
 /// Start the embedded Web dashboard.
@@ -26,6 +35,10 @@ pub async fn start_dashboard(state: Arc<AppState>, host: &str, port: u16) -> any
         .route("/", get(routes::dashboard::index))
         .route("/api/status", get(routes::dashboard::status))
         .route("/api/portfolio", get(routes::dashboard::portfolio))
+        .route("/api/positions", get(routes::dashboard::positions))
+        .route("/api/orders", get(routes::dashboard::orders))
+        .route("/api/decisions", get(routes::dashboard::decisions))
+        .route("/api/analysis", get(routes::dashboard::analysis))
         .route("/api/strategies", get(routes::dashboard::strategies_list))
         .route("/api/brokers", get(routes::dashboard::brokers_list))
         .route("/api/health", get(health))
@@ -37,6 +50,13 @@ pub async fn start_dashboard(state: Arc<AppState>, host: &str, port: u16) -> any
             "/api/trading/resume",
             axum::routing::post(routes::dashboard::resume_trading),
         )
+        // Unknown paths answer JSON, not the plain-text axum default.
+        .fallback(|| async {
+            (
+                StatusCode::NOT_FOUND,
+                axum::Json(serde_json::json!({ "error": "not found" })),
+            )
+        })
         .with_state(state);
 
     // Optional bearer token for `/api/*`; unset = localhost-only trust model.

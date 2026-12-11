@@ -6,23 +6,47 @@
 
 use anyhow::Result;
 use async_trait::async_trait;
+use std::collections::HashMap;
 
 use crate::core::*;
 use crate::provider::signal_aggregator::SignalAggregator;
 
+/// Consecutive errors before a sub-strategy is benched (spec: disable a
+/// repeatedly failing strategy and redistribute its weight).
+const MAX_CONSECUTIVE_ERRORS: u32 = 3;
+/// Successful ticks before a benched strategy is given another chance.
+const PROBE_EVERY_TICKS: u32 = 50;
+
 pub struct MultiStrategy {
     strategies: Vec<Box<dyn Strategy>>,
     aggregator: SignalAggregator,
+    /// Health bookkeeping per sub-strategy name. `Mutex` because `analyze`
+    /// takes `&self`; the lock is held for a few statements, never an await.
+    health: std::sync::Mutex<HashMap<String, StrategyHealth>>,
+    /// Ticks since the last health probe; benched strategies get one call
+    /// every `PROBE_EVERY_TICKS` to re-earn their place.
+    ticks_since_probe: u32,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct StrategyHealth {
+    consecutive_errors: u32,
+    /// Currently benched (disabled from voting).
+    benched: bool,
+    ticks_on_bench: u32,
 }
 
 impl MultiStrategy {
-    pub fn new(
-        strategies: Vec<Box<dyn Strategy>>,
-        weights: std::collections::HashMap<String, f64>,
-    ) -> Self {
+    pub fn new(strategies: Vec<Box<dyn Strategy>>, weights: HashMap<String, f64>) -> Self {
+        let health = strategies
+            .iter()
+            .map(|s| (s.name().to_string(), StrategyHealth::default()))
+            .collect();
         Self {
             strategies,
             aggregator: SignalAggregator::new(weights),
+            health: std::sync::Mutex::new(health),
+            ticks_since_probe: 0,
         }
     }
 
@@ -30,7 +54,7 @@ impl MultiStrategy {
     pub fn default_set(
         interval_size: String,
         quantity_limit: u32,
-        weights: std::collections::HashMap<String, f64>,
+        weights: HashMap<String, f64>,
     ) -> Self {
         Self::new(
             vec![
@@ -53,6 +77,71 @@ impl MultiStrategy {
 
     pub fn names(&self) -> Vec<&str> {
         self.strategies.iter().map(|s| s.name()).collect()
+    }
+
+    /// Names of sub-strategies currently benched for repeated failures.
+    pub fn benched(&self) -> Vec<String> {
+        self.health
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(_, h)| h.benched)
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    /// Manually adjust a sub-strategy's vote weight (spec: performance-based
+    /// weight adjustment when configured — a caller with PnL/win-rate
+    /// feedback feeds deltas here; positive raises, negative lowers).
+    /// Returns the new weight.
+    pub fn adjust_weight(&mut self, name: &str, delta: f64) -> f64 {
+        let current = self.aggregator.weights.get(name).copied().unwrap_or(1.0);
+        let next = (current + delta).max(0.0);
+        self.aggregator.weights.insert(name.to_string(), next);
+        next
+    }
+
+    /// Record a sub-strategy result. Repeated errors bench the strategy (its
+    /// signals stop being collected, so its weight is effectively
+    /// redistributed across the rest).
+    fn record_result(&self, name: &str, ok: bool) {
+        let mut health = self.health.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(h) = health.get_mut(name) else {
+            return;
+        };
+        if ok {
+            h.consecutive_errors = 0;
+            return;
+        }
+        h.consecutive_errors += 1;
+        if h.consecutive_errors >= MAX_CONSECUTIVE_ERRORS && !h.benched {
+            log::warn!(
+                "MultiStrategy: `{name}` failed {} ticks in a row — benched, weight redistributed",
+                h.consecutive_errors
+            );
+            h.benched = true;
+            h.ticks_on_bench = 0;
+        }
+    }
+
+    /// Probe benched strategies periodically so a recovered one comes back.
+    fn maybe_probe_benched(&mut self) {
+        self.ticks_since_probe += 1;
+        if self.ticks_since_probe < PROBE_EVERY_TICKS {
+            return;
+        }
+        self.ticks_since_probe = 0;
+        let mut health = self.health.lock().unwrap_or_else(|e| e.into_inner());
+        for h in health.values_mut() {
+            if h.benched {
+                h.ticks_on_bench += 1;
+                if h.ticks_on_bench >= 1 {
+                    log::info!("MultiStrategy: probing a benched strategy");
+                    h.benched = false;
+                    h.consecutive_errors = 0;
+                }
+            }
+        }
     }
 }
 
@@ -77,13 +166,27 @@ impl Strategy for MultiStrategy {
     async fn analyze(&self, broker: &dyn Broker, instrument: &str) -> Result<Vec<Signal>> {
         let mut signals = Vec::new();
         for strategy in &self.strategies {
+            // A benched strategy stays out of the vote until it is probed —
+            // its weight is effectively redistributed across the rest.
+            {
+                let health = self.health.lock().unwrap_or_else(|e| e.into_inner());
+                if health.get(strategy.name()).is_some_and(|h| h.benched) {
+                    continue;
+                }
+            }
             match strategy.analyze(broker, instrument).await {
-                Ok(mut s) => signals.append(&mut s),
+                Ok(mut s) => {
+                    self.record_result(strategy.name(), true);
+                    signals.append(&mut s);
+                }
                 // One strategy failing must not silence the others.
-                Err(e) => log::warn!(
-                    "MultiStrategy: {} failed on {instrument}: {e}",
-                    strategy.name()
-                ),
+                Err(e) => {
+                    self.record_result(strategy.name(), false);
+                    log::warn!(
+                        "MultiStrategy: {} failed on {instrument}: {e}",
+                        strategy.name()
+                    );
+                }
             }
         }
         if signals.is_empty() {
@@ -99,6 +202,7 @@ impl Strategy for MultiStrategy {
     }
 
     async fn on_tick(&mut self, broker: &dyn Broker) -> Result<()> {
+        self.maybe_probe_benched();
         for s in &mut self.strategies {
             s.on_tick(broker).await?;
         }
@@ -181,5 +285,138 @@ mod tests {
     fn empty_set_is_invalid() {
         let multi = MultiStrategy::new(vec![], HashMap::new());
         assert!(multi.validate().is_err());
+    }
+
+    /// A sub-strategy whose behavior the test controls: errors on demand.
+    struct SwitchableStrategy {
+        fail: std::sync::atomic::AtomicBool,
+    }
+
+    impl SwitchableStrategy {
+        fn failing() -> Box<Self> {
+            Box::new(SwitchableStrategy {
+                fail: std::sync::atomic::AtomicBool::new(true),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl Strategy for SwitchableStrategy {
+        fn name(&self) -> &str {
+            "failing"
+        }
+
+        fn kind(&self) -> StrategyKind {
+            StrategyKind::Momentum
+        }
+
+        async fn on_start(&mut self, _broker: &dyn Broker) -> Result<()> {
+            Ok(())
+        }
+
+        async fn analyze(&self, _broker: &dyn Broker, _instrument: &str) -> Result<Vec<Signal>> {
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                anyhow::bail!("boom");
+            }
+            Ok(Vec::new())
+        }
+
+        async fn on_tick(&mut self, _broker: &dyn Broker) -> Result<()> {
+            Ok(())
+        }
+
+        fn validate(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn failing_strategy_is_benched_after_repeated_errors() {
+        use crate::broker::MockBroker;
+
+        let broker = MockBroker::new("A".into(), 1_000_000.0);
+        broker.set_price("SBER", 100.0).await;
+        let failing = SwitchableStrategy::failing();
+        let multi = MultiStrategy::new(vec![failing], HashMap::new());
+        assert!(multi.benched().is_empty());
+
+        // MAX_CONSECUTIVE_ERRORS failures bench the strategy.
+        for _ in 0..crate::strategy::multi::MAX_CONSECUTIVE_ERRORS {
+            multi.analyze(&broker, "SBER").await.unwrap();
+        }
+        assert_eq!(multi.benched(), vec!["failing".to_string()]);
+    }
+
+    /// Same as [`SwitchableStrategy`] but the switch lives in an `Arc`, so the
+    /// test can flip it while the strategy is owned by the multi.
+    struct SharedSwitchable {
+        fail: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait]
+    impl Strategy for SharedSwitchable {
+        fn name(&self) -> &str {
+            "failing"
+        }
+
+        fn kind(&self) -> StrategyKind {
+            StrategyKind::Momentum
+        }
+
+        async fn on_start(&mut self, _broker: &dyn Broker) -> Result<()> {
+            Ok(())
+        }
+
+        async fn analyze(&self, _broker: &dyn Broker, _instrument: &str) -> Result<Vec<Signal>> {
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                anyhow::bail!("boom");
+            }
+            Ok(Vec::new())
+        }
+
+        async fn on_tick(&mut self, _broker: &dyn Broker) -> Result<()> {
+            Ok(())
+        }
+
+        fn validate(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn benched_strategy_recovers_on_probe() {
+        use crate::broker::MockBroker;
+        use std::sync::Arc;
+
+        let broker = MockBroker::new("A".into(), 1_000_000.0);
+        broker.set_price("SBER", 100.0).await;
+        let failing_flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let failing = Box::new(SharedSwitchable {
+            fail: failing_flag.clone(),
+        });
+        let mut multi = MultiStrategy::new(vec![failing], HashMap::new());
+        for _ in 0..crate::strategy::multi::MAX_CONSECUTIVE_ERRORS {
+            multi.analyze(&broker, "SBER").await.unwrap();
+        }
+        assert_eq!(multi.benched(), vec!["failing".to_string()]);
+
+        // The strategy is fixed now; the probe cycle lets it back in.
+        // `set_fail` goes through the same `Arc` the strategy itself holds —
+        // the switchable flag is an `AtomicBool`, shared via a clone.
+        failing_flag.store(false, std::sync::atomic::Ordering::SeqCst);
+        for _ in 0..crate::strategy::multi::PROBE_EVERY_TICKS + 1 {
+            multi.on_tick(&broker).await.unwrap();
+        }
+        assert!(multi.benched().is_empty(), "recovered strategy returns");
+    }
+
+    #[test]
+    fn adjust_weight_changes_the_vote_weight() {
+        let mut multi = MultiStrategy::new(vec![SwitchableStrategy::failing()], HashMap::new());
+        let w = multi.adjust_weight("failing", -0.3);
+        assert!((w - 0.7).abs() < 1e-9, "1.0 - 0.3 = 0.7, got {w}");
+        // Floor at zero.
+        let floor = multi.adjust_weight("failing", -10.0);
+        assert_eq!(floor, 0.0);
     }
 }

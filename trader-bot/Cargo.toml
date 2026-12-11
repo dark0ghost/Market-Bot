@@ -22,7 +22,7 @@ name = "trader-bot"
 path = "src/main.rs"
 
 [dependencies]
-t-invest-sdk = "0.17.0"
+t-invest-sdk = "0.18.0"
 tokio = { workspace = true, features = ["full"] }
 anyhow = { workspace = true }
 thiserror = "2.0"
@@ -50,7 +50,7 @@ ollama-rs = { version = "0.3.1", features = ["stream", "macros", "tool-implement
 # ─── New dependencies for refactored architecture ─────────────────────
 async-trait = "0.1"
 uuid = { version = "1", features = ["v4"] }
-quick-xml = "0.37"
+quick-xml = "0.41"
 rmcp = { version = "3.5.1", features = ["client", "reqwest", "transport-child-process", "transport-streamable-http-client-reqwest"], default-features = false }
 
 [dev-dependencies]
