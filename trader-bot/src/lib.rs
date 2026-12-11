@@ -7,7 +7,11 @@ pub mod client;
 pub mod config;
 pub mod error;
 pub mod execution;
-pub mod mcp;
+/// MCP clients (generic transport + Perplexica) — `mb-mcp` crate.
+pub use mb_mcp as mcp;
+
+/// ML inference (FinBERT ONNX) — `mb-ml` crate.
+pub use mb_ml as ml_inference;
 pub mod provider;
 pub mod strategy;
 
@@ -22,8 +26,6 @@ pub mod broker;
 /// Web dashboard API
 pub mod api;
 
-/// ONNX-based ML inference (FinBERT, etc.)
-pub mod ml_inference;
 
 /// Polymorphic logging infrastructure
 pub mod logging;

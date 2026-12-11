@@ -39,14 +39,13 @@ futures = "0.3"
 axum = "0.7"
 
 # ─── ONNX ML Inference ─────────────────────────────────────────────────
-ort = { version = "2.0.0-rc.12", features = ["ndarray", "half"] }
-ndarray = "0.16"
-tokenizers = "0.21"
-notify = "7.0"
 
 # ─── LLM / Ollama ─────────────────────────────────────────────────────
 # Transport + reply parsing live in the dedicated crate (plan: выделить llm pipeline).
 llm-pipeline = { workspace = true }
+mb-core = { workspace = true }
+mb-ml = { workspace = true }
+mb-mcp = { workspace = true }
 
 # ─── New dependencies for refactored architecture ─────────────────────
 async-trait = "0.1"
@@ -58,7 +57,6 @@ quick-xml = "0.41"
 # multi-step research pipeline (search → assess → refine → synthesize).
 langgraph = { version = "0.2.5", features = ["sqlite"] }
 redis = { version = "0.32", default-features = false, features = ["tokio-comp", "connection-manager"] }
-rmcp = { version = "3.5.1", features = ["client", "reqwest", "transport-child-process", "transport-streamable-http-client-reqwest"], default-features = false }
 
 [dev-dependencies]
 # `start_paused` lets the TWAP/VWAP tests skip their sleeps instead of waiting.

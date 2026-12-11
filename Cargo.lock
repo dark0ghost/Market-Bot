@@ -1903,6 +1903,44 @@ dependencies = [
 ]
 
 [[package]]
+name = "mb-core"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "serde",
+]
+
+[[package]]
+name = "mb-mcp"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "log",
+ "reqwest 0.12.28",
+ "rmcp",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "mb-ml"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "log",
+ "ndarray 0.16.1",
+ "notify",
+ "ort",
+ "serde",
+ "serde_json",
+ "tokenizers",
+]
+
+[[package]]
 name = "md-5"
 version = "0.10.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4011,21 +4049,19 @@ dependencies = [
  "langgraph",
  "llm-pipeline",
  "log",
- "ndarray 0.16.1",
- "notify",
- "ort",
+ "mb-core",
+ "mb-mcp",
+ "mb-ml",
  "prost-types",
  "quick-xml",
  "redis",
  "reqwest 0.12.28",
- "rmcp",
  "rust_decimal",
  "serde",
  "serde_json",
  "t-invest-sdk",
  "ta",
  "thiserror",
- "tokenizers",
  "tokio",
  "uuid",
 ]
