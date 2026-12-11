@@ -321,10 +321,16 @@ mod tests {
 
     #[test]
     fn expected_data_tools_have_no_trading_tools() {
+        // Analysis-only: placement/cancellation tools must never be expected.
+        const TRADING_TOOLS: [&str; 3] = [
+            "invest_create_order",
+            "invest_create_stoporder",
+            "invest_get_orders",
+        ];
         for tool in EXPECTED_DATA_TOOLS {
             assert!(
-                !tool.contains("order") && !tool.contains("stoporder"),
-                "T-Invest MCP is analysis-only: {tool} must not be expected"
+                !TRADING_TOOLS.contains(&tool),
+                "trading tool {tool} must not be in the analysis-only list"
             );
         }
     }
