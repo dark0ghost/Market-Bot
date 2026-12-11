@@ -2,7 +2,8 @@
 *~
 # ─── AI Agent configs ────────────────────────────────────────────────
 *.arrow
-.claude/
+!.claude/memory_bank/*
+.claude/settings.local.json
 # ─── Config (API keys, secrets) ───────────────────────────────────────
 credentials.json
 credentials.yml
@@ -45,3 +46,8 @@ training/data_collected/
 /training/finbert_sft/data
 /training/finbert_sft/data_backup
 .vscode/
+
+/plans
+/docs/superpowers/*
+
+.claude

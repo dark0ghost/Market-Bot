@@ -33,20 +33,20 @@ impl Default for TradingCalendar {
         // Russia has no DST, so these are stable year over year.
         Self {
             holidays: vec![
-                (1, 1),   // New Year
-                (1, 2),   // New Year holidays
-                (1, 3),   // New Year holidays
-                (1, 4),   // New Year holidays
-                (1, 5),   // New Year holidays
-                (1, 6),   // New Year holidays
-                (1, 7),   // Orthodox Christmas
-                (1, 8),   // New Year holidays
-                (2, 23),  // Defender of the Fatherland Day
-                (3, 8),   // International Women's Day
-                (5, 1),   // Labour Day
-                (5, 9),   // Victory Day
-                (6, 12),  // Russia Day
-                (11, 4),  // Unity Day
+                (1, 1),  // New Year
+                (1, 2),  // New Year holidays
+                (1, 3),  // New Year holidays
+                (1, 4),  // New Year holidays
+                (1, 5),  // New Year holidays
+                (1, 6),  // New Year holidays
+                (1, 7),  // Orthodox Christmas
+                (1, 8),  // New Year holidays
+                (2, 23), // Defender of the Fatherland Day
+                (3, 8),  // International Women's Day
+                (5, 1),  // Labour Day
+                (5, 9),  // Victory Day
+                (6, 12), // Russia Day
+                (11, 4), // Unity Day
             ],
         }
     }
@@ -90,10 +90,10 @@ impl TradingCalendar {
         }
 
         // Trading hours 10:00–18:45 MSK (inclusive of open, exclusive of close minute boundary).
-        let after_open = hour > MOEX_OPEN_HOUR
-            || (hour == MOEX_OPEN_HOUR && minute >= MOEX_OPEN_MINUTE);
-        let before_close = hour < MOEX_CLOSE_HOUR
-            || (hour == MOEX_CLOSE_HOUR && minute < MOEX_CLOSE_MINUTE);
+        // MOEX_OPEN_MINUTE is 0, so `minute >= 0` is always true for u32; compare hour alone.
+        let after_open = hour >= MOEX_OPEN_HOUR;
+        let before_close =
+            hour < MOEX_CLOSE_HOUR || (hour == MOEX_CLOSE_HOUR && minute < MOEX_CLOSE_MINUTE);
 
         after_open && before_close
     }

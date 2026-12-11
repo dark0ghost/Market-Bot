@@ -13,14 +13,12 @@ ai-trade-bot/
 │   │   ├── main.rs              # Entry point, wires everything
 │   │   ├── core/                # Broker-agnostic types & traits
 │   │   ├── broker/              # Tinkoff, Mock, Finam
-│   │   ├── datasource/          # Tinkoff, Finam
 │   │   ├── ml_inference/        # ONNX (FinBERT NLP)
 │   │   ├── strategy/            # Grid, Interval, Momentum, etc.
 │   │   ├── execution/           # Order management
 │   │   ├── config/              # Config loading
 │   │   └── api/                 # Axum dashboard
 │   └── config/account.json
-├── mcp-client/                  # LLM integration (Ollama)
 ├── training/
 │   ├── finbert_sft/             # FinBERT SFT pipeline
 │   └── data_collection/         # RSS + Perplexica → Ollama labeling
@@ -30,7 +28,7 @@ ai-trade-bot/
 
 **Data flow:**
 ```
-WS OrderBook → features → ONNX FinBERT → Decision Engine → Risk → Execution
+Candles + OrderBook → indicators + FinBERT news sentiment → Decision Engine → Risk → Execution
                                             ↕
 Perplexica → Redis ← Context Service
 ```
@@ -65,7 +63,6 @@ python training/data_collection/collect.py --merge
 |------|---------|
 | Add broker | impl `Broker` trait in `broker/`, register in `mod.rs` |
 | Add strategy | impl `Strategy` trait, register in `strategy/registry.rs` |
-| Add data source | impl `DataSource` trait in `datasource/` |
 | ONNX model update | replace `models/finbert/model.onnx`, auto hot-reload |
 | Dashboard route | add to `api/routes/` |
 

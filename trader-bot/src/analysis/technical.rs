@@ -265,12 +265,14 @@ impl TechnicalAnalyzer {
 
         let mut bb = match BollingerBands::new(period, self.bollinger_std_dev) {
             Ok(bb) => bb,
-            Err(_) => return BollingerValues {
-                upper: 0.0,
-                middle: 0.0,
-                lower: 0.0,
-                bandwidth: 0.0,
-            },
+            Err(_) => {
+                return BollingerValues {
+                    upper: 0.0,
+                    middle: 0.0,
+                    lower: 0.0,
+                    bandwidth: 0.0,
+                };
+            }
         };
 
         let mut upper = 0.0;
@@ -309,7 +311,7 @@ impl TechnicalAnalyzer {
             };
         }
 
-        let current_volume = *volumes.last().unwrap();
+        let current_volume = *volumes.last().unwrap_or(&0.0);
         let avg_volume: f64 = volumes.iter().sum::<f64>() / volumes.len() as f64;
         let volume_ratio = if avg_volume > 0.0 {
             current_volume / avg_volume
@@ -398,7 +400,7 @@ impl TechnicalAnalyzer {
 
         let min_price = prices.iter().cloned().fold(f64::INFINITY, f64::min);
         let max_price = prices.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-        let current_price = *prices.last().unwrap();
+        let current_price = *prices.last().unwrap_or(&0.0);
 
         // Simple levels based on extremes
         let mut supports = vec![min_price];
@@ -418,8 +420,11 @@ impl TechnicalAnalyzer {
             }
         }
 
-        supports.sort_by(|a, b| b.partial_cmp(a).unwrap());
-        resistances.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        // `total_cmp` is NaN-stable (NaN sorts as larger than any non-Nan by
+        // IEEE ordering); `partial_cmp(..).unwrap()` would panic on a NaN that
+        // slipped in from broker data or a divide-by-zero upstream.
+        supports.sort_by(|a, b| b.total_cmp(a));
+        resistances.sort_by(|a, b| a.total_cmp(b));
 
         (supports, resistances)
     }
@@ -533,6 +538,25 @@ mod tests {
         );
 
         assert_eq!(recommendation, Recommendation::StrongBuy);
+    }
+
+    #[test]
+    fn find_support_resistance_handles_nan_without_panicking() {
+        // Regression guard: a NaN in the price series (broker data or a
+        // divide-by-zero upstream) used to panic the sort comparators.
+        let analyzer = TechnicalAnalyzer::new();
+        let prices = vec![10.0, f64::NAN, 20.0, 15.0, f64::NAN, 5.0];
+        let (supports, resistances) = analyzer.find_support_resistance(&prices);
+        assert!(!supports.is_empty());
+        assert!(!resistances.is_empty());
+    }
+
+    #[test]
+    fn find_support_resistance_on_empty_prices_does_not_panic() {
+        let analyzer = TechnicalAnalyzer::new();
+        let (supports, resistances) = analyzer.find_support_resistance(&[]);
+        assert!(supports.is_empty());
+        assert!(resistances.is_empty());
     }
 
     #[test]

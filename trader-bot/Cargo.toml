@@ -22,7 +22,7 @@ name = "trader-bot"
 path = "src/main.rs"
 
 [dependencies]
-t-invest-sdk = "0.17.0"
+t-invest-sdk = "0.18.0"
 tokio = { workspace = true, features = ["full"] }
 anyhow = { workspace = true }
 thiserror = "2.0"
@@ -31,31 +31,28 @@ serde_json = { workspace = true }
 reqwest = { workspace = true, features = ["json"] }
 ta = "0.5.0"
 fin-primitives = { version = "4.0.1", default-features = false, features = ["indicators"] }
-chrono = { version = "0.4.38", features = ["serde"] }
-log = "0.4.22"
-env_logger = "0.11.5"
-prost-types = "0.14.3"
-csv = "1.3"
 rust_decimal = "1.42"
+chrono = { version = "0.4.38", features = ["serde"] }
+log = { version = "0.4.22", features = ["std"] }
+prost-types = "0.14.3"
 futures = "0.3"
-clickhouse = "0.12"
-tokio-cron-scheduler = "0.13"
-tonic = "0.14"
-tokio-stream = "0.1"
 axum = "0.7"
 
 # ─── ONNX ML Inference ─────────────────────────────────────────────────
 ort = { version = "2.0.0-rc.12", features = ["ndarray", "half"] }
 ndarray = "0.16"
 tokenizers = "0.21"
-arc-swap = "1.7"
 notify = "7.0"
-notify-debouncer-mini = "0.4"
 
 # ─── LLM / Ollama ─────────────────────────────────────────────────────
 ollama-rs = { version = "0.3.1", features = ["stream", "macros", "tool-implementations"] }
-schemars = { workspace = true, features = ["preserve_order"] }
 
 # ─── New dependencies for refactored architecture ─────────────────────
 async-trait = "0.1"
-rand = "0.8"
+uuid = { version = "1", features = ["v4"] }
+quick-xml = "0.41"
+rmcp = { version = "3.5.1", features = ["client", "reqwest", "transport-child-process", "transport-streamable-http-client-reqwest"], default-features = false }
+
+[dev-dependencies]
+# `start_paused` lets the TWAP/VWAP tests skip their sleeps instead of waiting.
+tokio = { workspace = true, features = ["full", "test-util"] }

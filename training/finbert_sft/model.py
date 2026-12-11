@@ -1,9 +1,7 @@
 from transformers import AutoModelForSequenceClassification, AutoTokenizer
-import yaml
 from pathlib import Path
 
-with open("training/finbert_sft/config.yaml") as f:
-    CONFIG = yaml.safe_load(f)
+from settings import CONFIG
 
 MODEL_NAME = CONFIG["model"]["name"]
 NUM_LABELS = CONFIG["model"]["num_labels"]

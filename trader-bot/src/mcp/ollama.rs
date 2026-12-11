@@ -1,80 +1,49 @@
-use std::sync::Arc;
-
 use ollama_rs::Ollama;
-use ollama_rs::coordinator::Coordinator;
 use ollama_rs::error::OllamaError;
+use ollama_rs::generation::chat::request::ChatMessageRequest;
 use ollama_rs::generation::chat::{ChatMessage, ChatMessageResponse};
 use ollama_rs::generation::parameters::FormatType;
-use tokio::sync::Mutex;
 
 use crate::mcp::llm_provider::LlmProvider;
 
 pub type LlmError = OllamaError;
 pub type LlmMessage = ChatMessageResponse;
 
+/// Stateless chat client: one request per call, no history kept.
+///
+/// This used to hold a `Coordinator`, which accumulates every message. That grew
+/// RAM and latency without bound and leaked one ticker's prompt into the next
+/// ticker's decision — the model saw the previous instrument's data as context.
 pub struct OllamaProvider {
     model: String,
-    host: String,
-    port: u16,
-    coordinator: Arc<Mutex<Coordinator<Vec<ChatMessage>>>>,
+    ollama: Ollama,
 }
 
 impl Clone for OllamaProvider {
     fn clone(&self) -> Self {
-        let ollama = Ollama::builder()
-            .host(self.host.clone())
-            .port(self.port)
-            .build();
-        let coordinator = Arc::new(Mutex::new(
-            Coordinator::new(ollama, self.model.clone(), vec![]).format(FormatType::Json),
-        ));
         OllamaProvider {
             model: self.model.clone(),
-            host: self.host.clone(),
-            port: self.port,
-            coordinator,
+            ollama: self.ollama.clone(),
         }
     }
 }
 
 impl OllamaProvider {
     pub fn new(model: String, host: String, port: u16) -> Self {
-        let ollama = Ollama::builder().host(host.clone()).port(port).build();
-        let coordinator = Arc::new(Mutex::new(
-            Coordinator::new(ollama, model.clone(), vec![]).format(FormatType::Json),
-        ));
-        OllamaProvider {
-            model,
-            host,
-            port,
-            coordinator,
-        }
+        let ollama = Ollama::builder().host(host).port(port).build();
+        OllamaProvider { model, ollama }
     }
 
-    #[cfg(test)]
-    fn add_tool<T: ollama_rs::generation::tools::Tool + 'static>(&mut self, tools: Vec<T>) {
-        let ollama = Ollama::builder()
-            .host(self.host.clone())
-            .port(self.port)
-            .build();
-        let mut coordinator = Coordinator::new(ollama, self.model.clone(), vec![]);
-        for tool in tools {
-            coordinator = coordinator.add_tool(tool)
-        }
-        let cord = self.coordinator.clone();
-        tokio::spawn(async move {
-            let mut guard = cord.lock().await;
-            *guard = coordinator;
-        });
+    /// The request one `send_message` call puts on the wire. Exposed so a test can
+    /// assert the payload carries exactly one message.
+    fn request(&self, text: String) -> ChatMessageRequest {
+        ChatMessageRequest::new(self.model.clone(), vec![ChatMessage::user(text)])
+            .format(FormatType::Json)
     }
 
-    #[cfg(test)]
-    async fn get_local_model(self) -> Result<Vec<ollama_rs::models::LocalModel>, OllamaError> {
-        let ollama = Ollama::builder()
-            .host(self.host.clone())
-            .port(self.port)
-            .build();
-        ollama.list_local_models().await
+    /// Model name this provider is configured for.
+    pub fn model(&self) -> &str {
+        &self.model
     }
 }
 
@@ -89,42 +58,39 @@ impl Default for OllamaProvider {
 
 impl LlmProvider<LlmMessage, LlmError> for OllamaProvider {
     async fn send_message(&self, text: String) -> Result<ChatMessageResponse, OllamaError> {
-        let user_message = ChatMessage::user(text);
-        let mut coordinator = self.coordinator.lock().await;
-        coordinator.chat(vec![user_message]).await
+        // `send_chat_messages` takes the request by value and keeps no history,
+        // so each call is independent of every call before it.
+        self.ollama.send_chat_messages(self.request(text)).await
     }
 }
 
 #[cfg(test)]
 mod test {
-    use crate::mcp::llm_provider::LlmProvider;
     use crate::mcp::ollama::OllamaProvider;
 
-    const CPU_TEMPERATURE: &str = "32";
+    /// Two calls must not share history: the second request carries one message,
+    /// not the first call's prompt plus the second.
+    #[test]
+    fn each_request_carries_exactly_one_message() {
+        let provider =
+            OllamaProvider::new("fin-expert".to_string(), "http://localhost".into(), 11434);
 
-    #[ignore]
-    #[tokio::test]
-    async fn test_default() {
-        let ollama = OllamaProvider::default();
-        let models = ollama.get_local_model().await.unwrap();
-        assert_ne!(models.len(), 0);
+        let first = provider.request("Analyze SBER".to_string());
+        let second = provider.request("Analyze GAZP".to_string());
+
+        assert_eq!(first.messages.len(), 1);
+        assert_eq!(second.messages.len(), 1);
+        assert_eq!(second.messages[0].content, "Analyze GAZP");
+        // The earlier prompt is nowhere in the later request.
+        assert!(!second.messages[0].content.contains("SBER"));
     }
 
-    #[ignore]
-    #[tokio::test]
-    async fn test_working_add_tool() {
-        let mut ollama = OllamaProvider::default();
-        ollama.add_tool(vec![get_cpu_temperature]);
-        let response = ollama
-            .send_message("What's the CPU temperature?".to_owned())
-            .await
-            .expect("Ollama not working");
-        assert!(response.message.content.contains(CPU_TEMPERATURE))
-    }
-
-    /// Get the CPU temperature in Celsius.
-    #[ollama_rs::function]
-    async fn get_cpu_temperature() -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-        Ok(CPU_TEMPERATURE.to_string())
+    #[test]
+    fn provider_is_cheap_to_clone_without_shared_history() {
+        let provider =
+            OllamaProvider::new("fin-expert".to_string(), "http://localhost".into(), 11434);
+        let clone = provider.clone();
+        assert_eq!(clone.model(), "fin-expert");
+        assert_eq!(provider.model(), "fin-expert");
     }
 }

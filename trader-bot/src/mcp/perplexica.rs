@@ -194,28 +194,27 @@ impl PerplexicaProvider {
             .await
             .context("Failed to parse Perplexica API response")?;
 
+        Ok(Self::to_search_result(api_response))
+    }
+
+    /// Sources without metadata carry no title/url, so they are dropped rather
+    /// than shown to the LLM as "Unknown" / "#" noise.
+    fn to_search_result(api_response: SearchResponse) -> SearchResult {
         let answer = api_response.message.unwrap_or_default();
-        let sources_info: Vec<SourceInfo> = api_response
+        let sources = api_response
             .sources
             .into_iter()
             .filter_map(|source| {
                 let metadata = source.metadata?;
-                let title = metadata.title.unwrap_or_else(|| "Unknown".to_string());
-                let url = metadata.url.unwrap_or_else(|| "#".to_string());
-                let snippet = source.content.unwrap_or_default();
-
                 Some(SourceInfo {
-                    title,
-                    url,
-                    snippet,
+                    title: metadata.title.unwrap_or_else(|| "Unknown".to_string()),
+                    url: metadata.url.unwrap_or_else(|| "#".to_string()),
+                    snippet: source.content.unwrap_or_default(),
                 })
             })
             .collect();
 
-        Ok(SearchResult {
-            answer,
-            sources: sources_info,
-        })
+        SearchResult { answer, sources }
     }
 
     /// Search for company information
@@ -271,7 +270,135 @@ impl PerplexicaProvider {
     }
 }
 
-#[allow(clippy::items_after_test_module)]
+/// Search tool using Perplexica
+/// Used with LLM for automatic information retrieval
+pub struct PerplexicaSearcher {
+    provider: PerplexicaProvider,
+}
+
+impl PerplexicaSearcher {
+    /// Create a new search tool
+    pub fn new(chat_model: ModelConfig, embedding_model: ModelConfig) -> Self {
+        PerplexicaSearcher {
+            provider: PerplexicaProvider::new(chat_model, embedding_model),
+        }
+    }
+
+    /// Create with a custom URL
+    pub fn with_url(base_url: &str, chat_model: ModelConfig, embedding_model: ModelConfig) -> Self {
+        PerplexicaSearcher {
+            provider: PerplexicaProvider::with_url(base_url, chat_model, embedding_model),
+        }
+    }
+
+    /// Search for company information by ticker and name
+    pub async fn search_company_info(
+        &self,
+        ticker: String,
+        company_name: String,
+    ) -> Result<String> {
+        let result = self.provider.search_company(&ticker, &company_name).await?;
+
+        let mut output = format!("=== Company Info: {} ({}) ===\n\n", company_name, ticker);
+        output.push_str(&result.answer);
+        output.push_str("\n\n=== Sources ===\n");
+
+        for (i, source) in result.sources.iter().enumerate() {
+            output.push_str(&format!("{}. {} - {}\n", i + 1, source.title, source.url));
+        }
+
+        Ok(output)
+    }
+
+    /// Search for latest news
+    pub async fn search_latest_news(&self, ticker: String) -> Result<String> {
+        let result = self.provider.search_news(&ticker).await?;
+
+        let mut output = format!("=== Latest News: {} ===\n\n", ticker);
+        output.push_str(&result.answer);
+        output.push_str("\n\n=== Sources ===\n");
+
+        for (i, source) in result.sources.iter().enumerate() {
+            output.push_str(&format!("{}. {} - {}\n", i + 1, source.title, source.url));
+        }
+
+        Ok(output)
+    }
+
+    /// Search for analyst ratings
+    pub async fn search_analyst_ratings(
+        &self,
+        ticker: String,
+        company_name: String,
+    ) -> Result<String> {
+        let result = self
+            .provider
+            .search_analyst_ratings(&ticker, &company_name)
+            .await?;
+
+        let mut output = format!("=== Analyst Ratings: {} ({}) ===\n\n", company_name, ticker);
+        output.push_str(&result.answer);
+        output.push_str("\n\n=== Sources ===\n");
+
+        for (i, source) in result.sources.iter().enumerate() {
+            output.push_str(&format!("{}. {} - {}\n", i + 1, source.title, source.url));
+        }
+
+        Ok(output)
+    }
+
+    /// General search query
+    pub async fn search(&self, query: String) -> Result<String> {
+        let result = self.provider.search(&query).await?;
+
+        let mut output = format!(
+            "=== Search Results ===\n\n{}\n\n=== Sources ===\n",
+            result.answer
+        );
+
+        for (i, source) in result.sources.iter().enumerate() {
+            output.push_str(&format!("{}. {} - {}\n", i + 1, source.title, source.url));
+        }
+
+        Ok(output)
+    }
+}
+
+// ─── Query text and section format shared with the MCP client ────────
+//
+// The REST path and the MCP path must ask the same questions and hand the LLM
+// the same text; otherwise switching transports silently changes the prompt.
+
+/// Query text for the company-info lookup.
+pub fn company_query(ticker: &str, company_name: &str) -> String {
+    format!(
+        "{} ({}) stocks news financial analysis",
+        company_name, ticker
+    )
+}
+
+/// Query text for the latest-news lookup.
+pub fn news_query(ticker: &str) -> String {
+    format!("{} stock latest news", ticker)
+}
+
+/// Query text for the analyst-ratings lookup.
+pub fn ratings_query(ticker: &str, company_name: &str) -> String {
+    format!(
+        "{} {} analyst rating target price forecast",
+        ticker, company_name
+    )
+}
+
+/// Render one lookup as the section the LLM prompt receives.
+pub fn format_section(header: &str, result: &SearchResult) -> String {
+    let mut out = format!("=== {header} ===\n\n{}\n\n=== Sources ===\n", result.answer);
+    for (i, source) in result.sources.iter().enumerate() {
+        out.push_str(&format!("{}. {} - {}\n", i + 1, source.title, source.url));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -382,98 +509,59 @@ mod tests {
             PerplexicaSearcher::with_url("http://custom:3000", chat_model, embedding_model);
         assert_eq!(searcher_custom.provider.base_url, "http://custom:3000");
     }
-}
 
-/// Search tool using Perplexica
-/// Used with LLM for automatic information retrieval
-pub struct PerplexicaSearcher {
-    provider: PerplexicaProvider,
-}
-
-impl PerplexicaSearcher {
-    /// Create a new search tool
-    pub fn new(chat_model: ModelConfig, embedding_model: ModelConfig) -> Self {
-        PerplexicaSearcher {
-            provider: PerplexicaProvider::new(chat_model, embedding_model),
-        }
+    #[test]
+    fn to_search_result_keeps_sources_with_metadata() {
+        let resp = SearchResponse {
+            message: Some("Answer text".to_string()),
+            sources: vec![Source {
+                content: Some("snippet".to_string()),
+                metadata: Some(SourceMetadata {
+                    title: Some("Title".to_string()),
+                    url: Some("http://example.com".to_string()),
+                }),
+            }],
+        };
+        let result = PerplexicaProvider::to_search_result(resp);
+        assert_eq!(result.answer, "Answer text");
+        assert_eq!(result.sources.len(), 1);
+        assert_eq!(result.sources[0].title, "Title");
+        assert_eq!(result.sources[0].url, "http://example.com");
+        assert_eq!(result.sources[0].snippet, "snippet");
     }
 
-    /// Create with a custom URL
-    pub fn with_url(base_url: &str, chat_model: ModelConfig, embedding_model: ModelConfig) -> Self {
-        PerplexicaSearcher {
-            provider: PerplexicaProvider::with_url(base_url, chat_model, embedding_model),
-        }
+    #[test]
+    fn to_search_result_drops_sources_without_metadata() {
+        let resp = SearchResponse {
+            message: Some("Answer".to_string()),
+            sources: vec![
+                Source {
+                    content: Some("has metadata".to_string()),
+                    metadata: Some(SourceMetadata {
+                        title: None,
+                        url: None,
+                    }),
+                },
+                Source {
+                    content: Some("no metadata".to_string()),
+                    metadata: None,
+                },
+            ],
+        };
+        let result = PerplexicaProvider::to_search_result(resp);
+        assert_eq!(result.sources.len(), 1);
+        assert_eq!(result.sources[0].title, "Unknown");
+        assert_eq!(result.sources[0].url, "#");
     }
 
-    /// Search for company information by ticker and name
-    pub async fn search_company_info(
-        &self,
-        ticker: String,
-        company_name: String,
-    ) -> Result<String> {
-        let result = self.provider.search_company(&ticker, &company_name).await?;
-
-        let mut output = format!("=== Company Info: {} ({}) ===\n\n", company_name, ticker);
-        output.push_str(&result.answer);
-        output.push_str("\n\n=== Sources ===\n");
-
-        for (i, source) in result.sources.iter().enumerate() {
-            output.push_str(&format!("{}. {} - {}\n", i + 1, source.title, source.url));
-        }
-
-        Ok(output)
-    }
-
-    /// Search for latest news
-    pub async fn search_latest_news(&self, ticker: String) -> Result<String> {
-        let result = self.provider.search_news(&ticker).await?;
-
-        let mut output = format!("=== Latest News: {} ===\n\n", ticker);
-        output.push_str(&result.answer);
-        output.push_str("\n\n=== Sources ===\n");
-
-        for (i, source) in result.sources.iter().enumerate() {
-            output.push_str(&format!("{}. {} - {}\n", i + 1, source.title, source.url));
-        }
-
-        Ok(output)
-    }
-
-    /// Search for analyst ratings
-    pub async fn search_analyst_ratings(
-        &self,
-        ticker: String,
-        company_name: String,
-    ) -> Result<String> {
-        let result = self
-            .provider
-            .search_analyst_ratings(&ticker, &company_name)
-            .await?;
-
-        let mut output = format!("=== Analyst Ratings: {} ({}) ===\n\n", company_name, ticker);
-        output.push_str(&result.answer);
-        output.push_str("\n\n=== Sources ===\n");
-
-        for (i, source) in result.sources.iter().enumerate() {
-            output.push_str(&format!("{}. {} - {}\n", i + 1, source.title, source.url));
-        }
-
-        Ok(output)
-    }
-
-    /// General search query
-    pub async fn search(&self, query: String) -> Result<String> {
-        let result = self.provider.search(&query).await?;
-
-        let mut output = format!(
-            "=== Search Results ===\n\n{}\n\n=== Sources ===\n",
-            result.answer
-        );
-
-        for (i, source) in result.sources.iter().enumerate() {
-            output.push_str(&format!("{}. {} - {}\n", i + 1, source.title, source.url));
-        }
-
-        Ok(output)
+    #[test]
+    fn to_search_result_empty_message_gives_empty_answer() {
+        let resp = SearchResponse {
+            message: None,
+            sources: vec![],
+        };
+        let result = PerplexicaProvider::to_search_result(resp);
+        assert_eq!(result.answer, "");
+        assert!(result.sources.is_empty());
     }
 }

@@ -1,0 +1,110 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "market-bot/research_report.schema.json",
+  "title": "ResearchReport",
+  "description": "Market research report contract (plan 08). Shared by the Rust bot and the research service. Core fields are closed for changes; source-specific payloads go into `ext`. A changed core requires bumping `schema_version`.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "ticker",
+    "generated_at",
+    "thesis",
+    "sentiment",
+    "catalysts",
+    "sources",
+    "confidence",
+    "sources_responded",
+    "text"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1,
+      "description": "Contract version. Readers reject reports of an unknown major version and decide without research."
+    },
+    "ticker": {
+      "type": "string",
+      "description": "Instrument ticker (bare form, no exchange suffix)."
+    },
+    "generated_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "UTC instant the report was generated."
+    },
+    "thesis": {
+      "type": "string",
+      "description": "Main investment thesis, one paragraph."
+    },
+    "sentiment": {
+      "type": "object",
+      "required": ["scale", "rationale"],
+      "properties": {
+        "scale": {
+          "type": "string",
+          "description": "Sentiment scale identifier, e.g. `three-point` or `-1..1`."
+        },
+        "score": {
+          "type": ["number", "null"],
+          "description": "Numeric sentiment on `scale`, when computable."
+        },
+        "rationale": {
+          "type": "string",
+          "description": "Why this sentiment."
+        }
+      },
+      "additionalProperties": false
+    },
+    "catalysts": {
+      "type": "array",
+      "description": "Upcoming catalysts with expected dates.",
+      "items": {
+        "type": "object",
+        "required": ["description"],
+        "properties": {
+          "description": { "type": "string" },
+          "expected_date": {
+            "type": ["string", "null"],
+            "description": "Expected date, free-form (`2026-Q1`, `2026-12-30`)."
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "sources": {
+      "type": "array",
+      "description": "Sources the report leans on.",
+      "items": {
+        "type": "object",
+        "required": ["url", "title"],
+        "properties": {
+          "url": { "type": "string" },
+          "title": { "type": "string" },
+          "published_at": {
+            "type": ["string", "null"],
+            "description": "Publication date, free-form."
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "confidence": {
+      "type": "number",
+      "minimum": 0.0,
+      "maximum": 1.0,
+      "description": "Report confidence; low when few sources answered."
+    },
+    "sources_responded": {
+      "type": "array",
+      "description": "Which sources answered, e.g. `company_info`, `latest_news`, `analyst_ratings`.",
+      "items": { "type": "string" }
+    },
+    "text": {
+      "type": "string",
+      "description": "Rendered body shown in the LLM prompt verbatim."
+    },
+    "ext": {
+      "description": "Open extension section for source-specific payloads; never requires a version bump."
+    }
+  },
+  "additionalProperties": false
+}

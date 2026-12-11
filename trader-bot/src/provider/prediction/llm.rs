@@ -66,18 +66,30 @@ impl LlmPredictor {
             prompt.push_str(&format!("Fundamental rating: {:?}\n", fund.rating));
         }
 
+        if let Some(ref research) = ctx.market_research {
+            prompt.push_str("\nMARKET RESEARCH (Perplexica):\n");
+            prompt.push_str(research.prompt_text());
+            prompt.push('\n');
+        }
+
+        // Few-shot history: the bot's own resolved decisions calibrate the
+        // model's confidence to its realized accuracy.
+        if !ctx.memory_examples.is_empty() {
+            prompt.push_str("\nRECENT BOT DECISIONS AND OUTCOMES (few-shot):\n");
+            for example in &ctx.memory_examples {
+                prompt.push_str("- ");
+                prompt.push_str(example);
+                prompt.push('\n');
+            }
+        }
+
         prompt.push_str("\nRespond ONLY with valid JSON:\n");
         prompt.push_str(r#"{"action":"BUY/SELL/HOLD","confidence":0.0-1.0,"conviction":-1.0-1.0,"rationale":"..."}"#);
         prompt
     }
 
     fn parse_response(&self, content: &str, _ctx: &PredictionContext) -> Result<Prediction> {
-        let json_start = content.find('{').unwrap_or(0);
-        let json_end = content.rfind('}').unwrap_or(content.len());
-        if json_start >= json_end {
-            anyhow::bail!("No valid JSON in LLM response");
-        }
-        let json_str = &content[json_start..=json_end];
+        let json_str = crate::mcp::llm_provider::extract_json_block(content)?;
 
         let parsed: serde_json::Value = serde_json::from_str(json_str)
             .map_err(|e| anyhow::anyhow!("LLM JSON parse error: {}", e))?;

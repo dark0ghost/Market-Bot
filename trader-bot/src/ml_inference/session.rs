@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use ort::environment::Environment;
 use ort::session::Session;
 use ort::session::builder::{GraphOptimizationLevel, SessionBuilder};
 use ort::value::Tensor;
@@ -7,22 +8,31 @@ use std::sync::{Arc, Mutex};
 
 pub struct OrtSessionPool {
     session: Arc<Mutex<Session>>,
+    /// ORT allows exactly one environment per process; sessions are built
+    /// against it, including on hot-reload.
+    environment: Environment,
     model_path: String,
     num_threads: usize,
 }
 
 impl OrtSessionPool {
     pub fn new(model_path: &str, num_threads: usize) -> Result<Self> {
-        let session = Self::build_session(model_path, num_threads)?;
+        let environment = ort::init().build().context("ORT environment init failed")?;
+        let session = Self::build_session(model_path, num_threads, &environment)?;
         Ok(Self {
             session: Arc::new(Mutex::new(session)),
+            environment,
             model_path: model_path.to_string(),
             num_threads,
         })
     }
 
-    fn build_session(model_path: &str, num_threads: usize) -> Result<Session> {
-        SessionBuilder::new()
+    fn build_session(
+        model_path: &str,
+        num_threads: usize,
+        environment: &Environment,
+    ) -> Result<Session> {
+        SessionBuilder::new(environment)
             .context("ORT init failed")?
             .with_optimization_level(GraphOptimizationLevel::Level3)
             .map_err(|e| anyhow::anyhow!("ORT opt level: {e}"))?
@@ -33,7 +43,7 @@ impl OrtSessionPool {
     }
 
     pub fn reload(&self) -> Result<()> {
-        let new = Self::build_session(&self.model_path, self.num_threads)?;
+        let new = Self::build_session(&self.model_path, self.num_threads, &self.environment)?;
         let mut session = self
             .session
             .lock()

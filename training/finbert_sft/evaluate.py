@@ -1,4 +1,3 @@
-import yaml
 import logging
 import torch
 import numpy as np
@@ -15,8 +14,7 @@ from dataset import prepare_dataset
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-with open("training/finbert_sft/config.yaml") as f:
-    CONFIG = yaml.safe_load(f)
+from settings import CONFIG
 
 LABELS = CONFIG["model"]["labels"]
 OUTPUT_DIR = CONFIG["training"]["output_dir"]

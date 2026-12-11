@@ -54,78 +54,6 @@ pub enum BotError {
     InvalidPrice(String),
 }
 
-/// Order execution errors
-#[derive(Error, Debug)]
-pub enum OrderError {
-    /// Order rejected
-    #[error("Order rejected: {0}")]
-    Rejected(String),
-
-    /// Order not found
-    #[error("Order not found: {order_id}")]
-    NotFound { order_id: String },
-
-    /// Insufficient liquidity
-    #[error("Insufficient liquidity to execute order")]
-    InsufficientLiquidity,
-
-    /// Price limit exceeded
-    #[error("Price exceeded allowed limits: {price}")]
-    PriceLimitExceeded { price: f64 },
-
-    /// Order validation error
-    #[error("Order validation failed: {0}")]
-    ValidationError(String),
-}
-
-/// Strategy errors
-#[derive(Error, Debug)]
-pub enum StrategyError {
-    /// Strategy not initialized
-    #[error("Strategy not initialized")]
-    NotInitialized,
-
-    /// Invalid configuration
-    #[error("Invalid configuration: {0}")]
-    InvalidConfig(String),
-
-    /// Calculation error
-    #[error("Calculation error: {0}")]
-    Calculation(String),
-}
-
-/// News analysis errors
-#[derive(Error, Debug)]
-pub enum NewsAnalysisError {
-    /// Failed to fetch news
-    #[error("Failed to fetch news: {0}")]
-    FetchError(String),
-
-    /// Parse error
-    #[error("News parse error: {0}")]
-    ParseError(String),
-
-    /// LLM analysis error
-    #[error("LLM analysis error: {0}")]
-    LLMError(String),
-
-    /// No data for analysis
-    #[error("No data for analysis")]
-    NoData,
-}
-
-/// Result with bot error
-pub type BotResult<T> = Result<T, BotError>;
-
-/// Result with order error
-pub type OrderResult<T> = Result<T, OrderError>;
-
-/// Result with strategy error
-pub type StrategyResult<T> = Result<T, StrategyError>;
-
-/// Result with news analysis error
-pub type NewsAnalysisResult<T> = Result<T, NewsAnalysisError>;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -148,37 +76,5 @@ mod tests {
         };
         assert!(err.to_string().contains("100"));
         assert!(err.to_string().contains("50"));
-    }
-
-    #[test]
-    fn test_order_error_display() {
-        let err = OrderError::Rejected("margin call".to_string());
-        assert!(err.to_string().contains("margin call"));
-
-        let err = OrderError::NotFound {
-            order_id: "123".to_string(),
-        };
-        assert!(err.to_string().contains("123"));
-
-        let err = OrderError::PriceLimitExceeded { price: 150.0 };
-        assert!(err.to_string().contains("150"));
-    }
-
-    #[test]
-    fn test_strategy_error_display() {
-        let err = StrategyError::NotInitialized;
-        assert!(err.to_string().contains("not initialized"));
-
-        let err = StrategyError::InvalidConfig("missing field".to_string());
-        assert!(err.to_string().contains("missing field"));
-    }
-
-    #[test]
-    fn test_news_analysis_error_display() {
-        let err = NewsAnalysisError::FetchError("network timeout".to_string());
-        assert!(err.to_string().contains("Failed to fetch news"));
-
-        let err = NewsAnalysisError::NoData;
-        assert!(err.to_string().contains("No data"));
     }
 }

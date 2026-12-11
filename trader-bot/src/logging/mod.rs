@@ -91,7 +91,13 @@ impl LogDestination for NetworkDestination {
     }
 
     fn write(&self, level: Level, target: &str, message: &str) {
-        if level < self.level_threshold {
+        // log::Level orders Error < Warn < Info < Debug; drop anything more verbose.
+        // Transport crates log every webhook POST; forwarding those would loop.
+        if level > self.level_threshold
+            || ["reqwest", "hyper", "h2", "rustls"]
+                .iter()
+                .any(|t| target.starts_with(t))
+        {
             return;
         }
         let body = serde_json::json!({
@@ -189,8 +195,7 @@ impl LoggerBuilder {
     }
 
     /// Register as the global logger (panics if already set)
-    pub fn init(self) -> Result<()> {
-        let max_level = log::LevelFilter::Debug;
+    pub fn init(self, max_level: log::LevelFilter) -> Result<()> {
         log::set_boxed_logger(Box::new(self.router)).map(|()| log::set_max_level(max_level))?;
         Ok(())
     }

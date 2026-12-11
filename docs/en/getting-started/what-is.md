@@ -1,6 +1,6 @@
 # What is Market Bot?
 
-Market Bot is an automated trading system with multi-strategy support (AI, Grid, Gates), multi-broker support, and ML-based market analysis.
+Market Bot is an automated trading system with multi-strategy support (AI, Grid, Interval, Momentum, Mean Reversion), multi-broker support, and ML-based market analysis.
 
 ## Key Features
 

@@ -1,4 +1,3 @@
-use crate::agent::CurrentPosition;
 use anyhow::Result;
 use t_invest_sdk::TInvestSdk;
 use t_invest_sdk::api::{GetAccountsRequest, PortfolioPosition, PortfolioRequest};
@@ -46,12 +45,9 @@ impl PortfolioService {
         let response = self.sdk.operations().get_portfolio(request).await?;
         let portfolio_response = response.into_inner();
 
+        // Whole-account equity (cash + every instrument), not one asset class.
         let total_amount = portfolio_response
-            .total_amount_shares
-            .or(portfolio_response.total_amount_bonds)
-            .or(portfolio_response.total_amount_etf)
-            .or(portfolio_response.total_amount_currencies)
-            .or(portfolio_response.total_amount_futures)
+            .total_amount_portfolio
             .map(|q| q.units as f64 + q.nano as f64 / 1_000_000_000.0)
             .unwrap_or(0.0);
 
@@ -59,6 +55,10 @@ impl PortfolioService {
             .positions
             .into_iter()
             .map(PositionInfo::from)
+            // Currency rows are cash, not positions. Left in, they made
+            // `max_open_positions` trip one early and let `position("RUB")`
+            // answer with a cash row.
+            .filter(|p: &PositionInfo| p.instrument_type != "currency")
             .collect();
 
         Ok(PortfolioInfo {
@@ -70,34 +70,30 @@ impl PortfolioService {
 
     /// Get available balance (free cash)
     pub async fn get_available_balance(&self) -> Result<f64> {
-        let portfolio = self.get_portfolio().await?;
+        // Cash now has to come from the unfiltered portfolio: `positions` above
+        // drops the currency rows that carry the ruble balance.
+        let request = PortfolioRequest {
+            account_id: self.account_id.clone(),
+            currency: None,
+        };
+        let response = self.sdk.operations().get_portfolio(request).await?;
+        let portfolio_response = response.into_inner();
 
-        // Get balance in rubles - look for cash positions
-        let rub_balance = portfolio
+        let all: Vec<PositionInfo> = portfolio_response
             .positions
-            .iter()
-            .find(|p| p.instrument_type == "bond" || p.instrument_type == "currency")
-            .map(|p| p.current_balance)
+            .into_iter()
+            .map(PositionInfo::from)
+            .collect();
+        let total_amount = portfolio_response
+            .total_amount_portfolio
+            .map(|q| q.units as f64 + q.nano as f64 / 1_000_000_000.0)
             .unwrap_or(0.0);
 
-        Ok(rub_balance)
-    }
-
-    /// Get current position by instrument
-    pub async fn get_position(&self, instrument_uid: &str) -> Result<Option<CurrentPosition>> {
-        let portfolio = self.get_portfolio().await?;
-
-        for position in portfolio.positions {
-            if position.uid == instrument_uid {
-                return Ok(Some(CurrentPosition {
-                    quantity: position.quantity as i32,
-                    average_price: position.average_position_price,
-                    current_value: position.current_balance * position.current_price,
-                }));
-            }
-        }
-
-        Ok(None)
+        Ok(available_from(&PortfolioInfo {
+            total_amount,
+            positions: all,
+            virtual_positions: vec![],
+        }))
     }
 
     /// Get all open positions
@@ -128,6 +124,8 @@ pub struct PortfolioInfo {
 #[derive(Debug, Clone)]
 pub struct PositionInfo {
     pub uid: String,
+    /// Bare ticker — the key every broker's `PortfolioView.positions` uses.
+    pub ticker: String,
     pub instrument_type: String,
     pub quantity: i64,
     pub current_balance: f64,
@@ -138,8 +136,9 @@ pub struct PositionInfo {
 
 impl From<PortfolioPosition> for PositionInfo {
     fn from(pos: PortfolioPosition) -> Self {
+        // Held amount (shares / currency units incl. fractional nano), not price.
         let current_balance = pos
-            .current_price
+            .quantity
             .as_ref()
             .map(|q| q.units as f64 + q.nano as f64 / 1_000_000_000.0)
             .unwrap_or(0.0);
@@ -164,6 +163,7 @@ impl From<PortfolioPosition> for PositionInfo {
 
         PositionInfo {
             uid: pos.instrument_uid,
+            ticker: pos.ticker,
             instrument_type: pos.instrument_type,
             quantity: pos.quantity.map(|q| q.units).unwrap_or(0),
             current_balance,
@@ -171,5 +171,86 @@ impl From<PortfolioPosition> for PositionInfo {
             average_position_price: average_price,
             expected_yield,
         }
+    }
+}
+
+/// Sum current_balance over positions reported as pure currency holdings.
+/// Bonds and other instruments are not spendable cash and must not leak in.
+fn sum_currency_balance(info: &PortfolioInfo) -> f64 {
+    info.positions
+        .iter()
+        .filter(|p| p.instrument_type == "currency")
+        .map(|p| p.current_balance)
+        .sum()
+}
+
+// ponytail: all currencies summed as one pot — per-currency split if
+// multi-currency accounts ever need it.
+fn available_from(info: &PortfolioInfo) -> f64 {
+    let sum = sum_currency_balance(info);
+    if sum > 0.0 {
+        return sum;
+    }
+    // No cash rows (seen on sandbox): cash = equity minus held instruments.
+    let held: f64 = info
+        .positions
+        .iter()
+        .filter(|p| p.instrument_type != "currency")
+        .map(|p| p.quantity as f64 * p.current_price)
+        .sum();
+    (info.total_amount - held).max(0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pos(instrument_type: &str, balance: f64) -> PositionInfo {
+        PositionInfo {
+            uid: format!("uid_{}", instrument_type),
+            ticker: instrument_type.to_uppercase(),
+            instrument_type: instrument_type.to_string(),
+            quantity: balance as i64,
+            current_balance: balance,
+            current_price: 1.0,
+            average_position_price: 1.0,
+            expected_yield: 0.0,
+        }
+    }
+
+    #[test]
+    fn available_balance_sums_only_currency_positions() {
+        let info = PortfolioInfo {
+            total_amount: 10_000.0,
+            positions: vec![
+                pos("currency", 5_000.0),
+                pos("currency", 500.0),
+                pos("bond", 50_000.0),
+                pos("share", 999_999.0),
+            ],
+            virtual_positions: vec![],
+        };
+        assert_eq!(available_from(&info), 5_500.0);
+    }
+
+    #[test]
+    fn available_balance_falls_back_to_equity_minus_holdings() {
+        // Sandbox accounts often report no cash positions at all.
+        let info = PortfolioInfo {
+            total_amount: 57_000.0,
+            positions: vec![pos("bond", 50_000.0)],
+            virtual_positions: vec![],
+        };
+        assert_eq!(available_from(&info), 7_000.0);
+    }
+
+    #[test]
+    fn available_balance_zero_when_empty() {
+        let info = PortfolioInfo {
+            total_amount: 0.0,
+            positions: vec![],
+            virtual_positions: vec![],
+        };
+        assert_eq!(available_from(&info), 0.0);
     }
 }

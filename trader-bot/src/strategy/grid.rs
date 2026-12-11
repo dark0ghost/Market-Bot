@@ -109,12 +109,17 @@ impl GridStrategy {
     }
 
     /// Check if orders need to be re-placed
-    pub const fn needs_rebalance(
+    pub fn needs_rebalance(
         &self,
         state: &GridState,
         current_price: f64,
         price_threshold: f64,
     ) -> bool {
+        // Spec: when the price moves outside the configured grid bounds the
+        // grid no longer brackets the market — recenter immediately.
+        if current_price < self.config.lower_price || current_price > self.config.upper_price {
+            return true;
+        }
         // If price changed significantly since last update
         let price_diff = (state.current_price - current_price).abs() / state.current_price;
         price_diff > price_threshold

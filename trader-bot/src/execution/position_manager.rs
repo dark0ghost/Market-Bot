@@ -1,11 +1,46 @@
+use crate::broker::tinkoff::quantize_price;
 use crate::core::{OrderAction, OrderStatus};
 use crate::provider::ExecutionProvider;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
+use std::collections::HashMap;
 use t_invest_sdk::TInvestSdk;
 use t_invest_sdk::api::{
-    GetOrdersRequest, OrderDirection, OrderExecutionReportStatus, OrderType, PostOrderRequest,
+    GetOrdersRequest, InstrumentIdType, InstrumentRequest, OrderDirection,
+    OrderExecutionReportStatus, OrderType, PostOrderRequest,
 };
+use tokio::sync::Mutex;
+
+/// Exchange trading rules for one instrument: lot size and tick step.
+/// A price that is not a multiple of `min_price_step` is rejected by the exchange.
+#[derive(Debug, Clone, Copy)]
+pub struct InstrumentSpecs {
+    /// Shares per lot. Order quantities on the wire are in lots.
+    pub lot_size: i32,
+    /// Minimum price increment (tick).
+    pub min_price_step: f64,
+}
+
+/// Account state for one pre-trade decision.
+#[derive(Debug, Clone, Copy)]
+pub struct AccountSnapshot {
+    /// Free cash.
+    pub balance: f64,
+    /// Open positions excluding currency rows.
+    pub open_positions: u32,
+    /// Total portfolio value — the daily-loss baseline is measured against it.
+    pub equity: f64,
+}
+
+/// Round `price` to a `Quotation` the way Tinkoff's own quotation builder does:
+/// round the nano part instead of truncating it, so a price survives the round
+/// trip (truncation shaves up to ~1 ns per price and compounds across orders).
+fn to_quotation_rounded(price: f64) -> t_invest_sdk::api::Quotation {
+    t_invest_sdk::api::Quotation {
+        units: price.trunc() as i64,
+        nano: (price.fract() * 1_000_000_000.0).round() as i32,
+    }
+}
 
 /// Order placement result
 #[derive(Debug, Clone)]
@@ -24,10 +59,16 @@ pub struct OrderResult {
 pub struct PositionManager {
     sdk: TInvestSdk,
     account_id: String,
+    /// Per-figi trading rules. The grid places ~10 orders per rebalance and each
+    /// one needs the tick step, so resolving them once per figi pays off.
+    specs: Mutex<HashMap<String, InstrumentSpecs>>,
 }
 
 /// Build a Tinkoff `PostOrderRequest` - single source of truth for order placement
 /// (was duplicated in `place_limit_order`, `place_market_order`, and `main.rs`).
+///
+/// `quantity` is in **lots** (what the exchange expects), and `price` must already
+/// be quantized to the instrument's tick step.
 #[allow(deprecated)]
 fn build_post_order_request(
     figi: &str,
@@ -44,10 +85,7 @@ fn build_post_order_request(
     PostOrderRequest {
         figi: Some(figi.to_string()),
         quantity: quantity as i64,
-        price: price.map(|p| t_invest_sdk::api::Quotation {
-            units: p as i64,
-            nano: ((p.fract() * 1_000_000_000.0) as i32),
-        }),
+        price: price.map(to_quotation_rounded),
         direction: direction as i32,
         account_id: account_id.to_string(),
         order_type: order_type as i32,
@@ -65,10 +103,69 @@ fn build_post_order_request(
 
 impl PositionManager {
     pub fn new(sdk: TInvestSdk, account_id: String) -> Self {
-        PositionManager { sdk, account_id }
+        PositionManager {
+            sdk,
+            account_id,
+            specs: Mutex::new(HashMap::new()),
+        }
     }
 
-    /// Place limit order
+    /// Lot size and tick step for `figi`, cached. A price that is not a multiple
+    /// of the tick step is rejected by the exchange, so every order path needs it.
+    pub async fn specs(&self, figi: &str) -> Result<InstrumentSpecs> {
+        if let Some(specs) = self.specs.lock().await.get(figi) {
+            return Ok(*specs);
+        }
+        let mut ic = self.sdk.instruments();
+        let resp = ic
+            .get_instrument_by(InstrumentRequest {
+                id_type: InstrumentIdType::Figi as i32,
+                class_code: None,
+                id: figi.to_string(),
+            })
+            .await?;
+        let inst = resp.into_inner().instrument.ok_or_else(|| {
+            anyhow::anyhow!("Instrument '{}' not found via GetInstrumentBy", figi)
+        })?;
+        let specs = InstrumentSpecs {
+            lot_size: inst.lot.max(1),
+            min_price_step: inst
+                .min_price_increment
+                .as_ref()
+                .map(|q| q.units as f64 + q.nano as f64 / 1_000_000_000.0)
+                .unwrap_or(0.0),
+        };
+        self.specs.lock().await.insert(figi.to_string(), specs);
+        Ok(specs)
+    }
+
+    /// Free cash, the number of non-currency positions, and account equity —
+    /// everything the pre-trade gate needs, including the daily-loss baseline.
+    pub async fn account_snapshot(&self) -> Result<AccountSnapshot> {
+        let ps = crate::client::PortfolioService::new(self.sdk.clone(), self.account_id.clone());
+        let balance = ps.get_available_balance().await?;
+        // Currency rows (RUB/USD balances) are not positions; counting them would
+        // make `max_open_positions` trigger early.
+        let open_positions = ps
+            .get_all_positions()
+            .await?
+            .iter()
+            .filter(|p| p.instrument_type != "currency")
+            .count() as u32;
+        let equity = ps.get_portfolio().await?.total_amount;
+        Ok(AccountSnapshot {
+            balance,
+            open_positions,
+            equity,
+        })
+    }
+
+    /// Place a limit order.
+    ///
+    /// `quantity` is in **lots** — what the exchange expects on the wire.
+    /// `price` is quantized to the instrument's tick step here, so callers may
+    /// pass a raw computed price (e.g. a grid level) without the exchange
+    /// rejecting it.
     pub async fn place_limit_order(
         &self,
         figi: &str,
@@ -76,6 +173,9 @@ impl PositionManager {
         quantity: i32,
         price: f64,
     ) -> Result<OrderResult> {
+        // Buy floors (never pay above intent), Sell ceils (never receive below).
+        let specs = self.specs(figi).await?;
+        let price = quantize_price(price, specs.min_price_step, &action);
         let request = build_post_order_request(
             figi,
             action.clone(),
@@ -107,8 +207,14 @@ impl PositionManager {
         action: OrderAction,
         quantity: i32,
     ) -> Result<OrderResult> {
-        let request =
-            build_post_order_request(figi, action.clone(), quantity, None, OrderType::Market, &self.account_id);
+        let request = build_post_order_request(
+            figi,
+            action.clone(),
+            quantity,
+            None,
+            OrderType::Market,
+            &self.account_id,
+        );
 
         let response = self.sdk.orders().post_order(request).await?;
         let order_response = response.into_inner();
@@ -127,6 +233,9 @@ impl PositionManager {
 
     /// Place a broker-side stop order (StopLoss or TakeProfit). Tinkoff executes it
     /// server-side, so the stop survives a bot crash - unlike an in-memory stop.
+    ///
+    /// `quantity` is in lots. Both the trigger and the child limit price are
+    /// quantized to the tick step; an unaligned trigger is rejected by the exchange.
     pub async fn place_stop_order(
         &self,
         figi: &str,
@@ -147,18 +256,16 @@ impl PositionManager {
             crate::core::StopOrderKind::TakeProfit => StopOrderType::TakeProfit,
         };
 
+        let specs = self.specs(figi).await?;
+        let stop_price = quantize_price(stop_price, specs.min_price_step, &action);
+        let limit_price = limit_price.map(|p| quantize_price(p, specs.min_price_step, &action));
+
         #[allow(deprecated)]
         let req = PostStopOrderRequest {
             figi: Some(figi.to_string()),
             quantity: quantity as i64,
-            price: limit_price.map(|p| Quotation {
-                units: p as i64,
-                nano: ((p.fract() * 1_000_000_000.0) as i32),
-            }),
-            stop_price: Some(Quotation {
-                units: stop_price as i64,
-                nano: ((stop_price.fract() * 1_000_000_000.0) as i32),
-            }),
+            price: limit_price.map(to_quotation_rounded),
+            stop_price: Some(to_quotation_rounded(stop_price)),
             direction: direction as i32,
             account_id: self.account_id.clone(),
             expiration_type: StopOrderExpirationType::GoodTillCancel as i32,
@@ -472,6 +579,43 @@ impl<E: ExecutionProvider> TradingExecutor<E> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_grid_level_price_is_quantized_to_tick() {
+        // A grid level is a computed float (e.g. 255.555…). Rounded to SBER's
+        // 0.01 tick, Buy floors and Sell ceils — never a worse fill than intended.
+        let level = 255.5555;
+        assert!((quantize_price(level, 0.01, &OrderAction::Buy) - 255.55).abs() < 1e-9);
+        assert!((quantize_price(level, 0.01, &OrderAction::Sell) - 255.56).abs() < 1e-9);
+        // Coarse tick (0.5): an unaligned level snaps to the step, which is what
+        // the exchange accepts.
+        assert!((quantize_price(150.3, 0.5, &OrderAction::Buy) - 150.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_quotation_rounds_nano_instead_of_truncating() {
+        // 100.29 in f64 is 100.28999999…; truncation sends 289_999_999 nano
+        // (an unaligned price the exchange rejects), rounding sends 290_000_000.
+        let q = to_quotation_rounded(100.29);
+        assert_eq!(q.units, 100);
+        assert_eq!(q.nano, 290_000_000);
+    }
+
+    #[test]
+    fn test_order_request_carries_lots_and_rounded_price() {
+        let req = build_post_order_request(
+            "BBG004730N88",
+            OrderAction::Buy,
+            7,
+            Some(100.29),
+            OrderType::Limit,
+            "ACC",
+        );
+        // Quantity goes on the wire as-is: callers pass lots.
+        assert_eq!(req.quantity, 7);
+        let price = req.price.expect("limit price set");
+        assert_eq!((price.units, price.nano), (100, 290_000_000));
+    }
 
     #[test]
     fn test_order_action_debug() {

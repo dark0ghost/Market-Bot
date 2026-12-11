@@ -78,10 +78,45 @@ pub enum CompanyRating {
     VeryPoor,  // 0-19
 }
 
+/// Rescale a category score computed from `count` available metrics.
+///
+/// Each category starts at a neutral 50 and every available metric moves it by
+/// ±10..20, nominally three metrics per category. The old `score / (count/3)`
+/// divided the *baseline* along with the deviations, so a single metric turned
+/// 65 into 195 — clamped to 100 and rated Excellent. MOEX ISS only serves P/E
+/// and P/B for most boards, so almost every share came out Good/Excellent and
+/// therefore a Buy.
+///
+/// Only the deviation from neutral is scaled here, and the result is clamped so
+/// a one-metric category cannot saturate the overall score on its own.
+const fn scale_partial(score: f64, count: u32) -> f64 {
+    if count == 0 {
+        return 50.0;
+    }
+    let scaled = 50.0 + (score - 50.0) / count as f64 * 3.0;
+    if scaled < 0.0 {
+        0.0
+    } else if scaled > 100.0 {
+        100.0
+    } else {
+        scaled
+    }
+}
+
 /// Fundamental analysis service
 pub struct FundamentalAnalyzer {
     /// Industry average values for comparison
     industry_averages: IndustryAverages,
+}
+
+/// Bundle of raw metric groups the analyzer scores. Keeps `analyze()` arity low.
+#[derive(Debug, Clone, Default)]
+pub struct FundamentalMetrics {
+    pub valuation: ValuationMetrics,
+    pub profitability: ProfitabilityMetrics,
+    pub financial_health: FinancialHealthMetrics,
+    pub growth: GrowthMetrics,
+    pub dividends: Option<DividendMetrics>,
 }
 
 /// Industry averages
@@ -105,18 +140,17 @@ impl FundamentalAnalyzer {
         &self,
         ticker: &str,
         company_name: &str,
-        valuation: ValuationMetrics,
-        profitability: ProfitabilityMetrics,
-        financial_health: FinancialHealthMetrics,
-        growth: GrowthMetrics,
-        dividends: Option<DividendMetrics>,
+        metrics: FundamentalMetrics,
     ) -> FundamentalAnalysis {
         // Calculate scores for each category
-        let valuation_score = self.score_valuation(&valuation);
-        let profitability_score = self.score_profitability(&profitability);
-        let financial_health_score = self.score_financial_health(&financial_health);
-        let growth_score = self.score_growth(&growth);
-        let dividend_score = dividends.as_ref().map_or(0.0, |d| self.score_dividends(d));
+        let valuation_score = self.score_valuation(&metrics.valuation);
+        let profitability_score = self.score_profitability(&metrics.profitability);
+        let financial_health_score = self.score_financial_health(&metrics.financial_health);
+        let growth_score = self.score_growth(&metrics.growth);
+        let dividend_score = metrics
+            .dividends
+            .as_ref()
+            .map_or(0.0, |d| self.score_dividends(d));
 
         // Overall score (weighted)
         let overall_score = (valuation_score * 0.25
@@ -127,9 +161,18 @@ impl FundamentalAnalyzer {
             .clamp(0.0, 100.0);
 
         let rating = self.score_to_rating(overall_score);
-        let key_risks = self.identify_risks(&valuation, &profitability, &financial_health, &growth);
-        let key_strengths =
-            self.identify_strengths(&valuation, &profitability, &financial_health, &growth);
+        let key_risks = self.identify_risks(
+            &metrics.valuation,
+            &metrics.profitability,
+            &metrics.financial_health,
+            &metrics.growth,
+        );
+        let key_strengths = self.identify_strengths(
+            &metrics.valuation,
+            &metrics.profitability,
+            &metrics.financial_health,
+            &metrics.growth,
+        );
 
         // Market cap calculation (if data available)
         let market_cap = None; // Requires external data
@@ -138,11 +181,11 @@ impl FundamentalAnalyzer {
             ticker: ticker.to_string(),
             company_name: company_name.to_string(),
             market_cap,
-            valuation,
-            profitability,
-            financial_health,
-            growth,
-            dividends,
+            valuation: metrics.valuation,
+            profitability: metrics.profitability,
+            financial_health: metrics.financial_health,
+            growth: metrics.growth,
+            dividends: metrics.dividends,
             overall_score,
             rating,
             key_risks,
@@ -193,11 +236,7 @@ impl FundamentalAnalyzer {
             count += 1;
         }
 
-        if count > 0 {
-            score / (count as f64 / 3.0)
-        } else {
-            50.0
-        }
+        scale_partial(score, count as u32)
     }
 
     /// Profitability scoring
@@ -243,11 +282,7 @@ impl FundamentalAnalyzer {
             count += 1;
         }
 
-        if count > 0 {
-            score / (count as f64 / 3.0)
-        } else {
-            50.0
-        }
+        scale_partial(score, count as u32)
     }
 
     /// Financial health scoring
@@ -293,11 +328,7 @@ impl FundamentalAnalyzer {
             count += 1;
         }
 
-        if count > 0 {
-            score / (count as f64 / 3.0)
-        } else {
-            50.0
-        }
+        scale_partial(score, count as u32)
     }
 
     /// Growth scoring
@@ -343,11 +374,7 @@ impl FundamentalAnalyzer {
             count += 1;
         }
 
-        if count > 0 {
-            score / (count as f64 / 3.0)
-        } else {
-            50.0
-        }
+        scale_partial(score, count as u32)
     }
 
     /// Dividend scoring
@@ -543,11 +570,13 @@ mod tests {
         let result = analyzer.analyze(
             "TEST",
             "Test Company",
-            valuation,
-            profitability,
-            financial_health,
-            growth,
-            None,
+            FundamentalMetrics {
+                valuation,
+                profitability,
+                financial_health,
+                growth,
+                dividends: None,
+            },
         );
 
         assert!(result.overall_score > 60.0);

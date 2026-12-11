@@ -81,6 +81,37 @@ println!("Источники: {:?}", result.sources);
 
 ## API
 
+### Транспорт: REST или MCP
+
+По умолчанию Perplexica вызывается напрямую по REST (`PerplexicaProvider`). Альтернативно тот же
+поиск идёт через MCP-сервер `trader-bot/mcp-perplexica/server.py` — один инструмент `search`,
+поднимающийся дочерним процессом по stdio.
+
+Включается в конфиге:
+
+```json
+"perplexica": {
+  "url": "http://localhost:3000",
+  "use_mcp": true
+}
+```
+
+Если сервер не стартует, бот пишет предупреждение и остаётся на REST: дополнительный транспорт не
+должен ломать исследование. Запросы и формат ответа у обоих транспортов общие
+(`company_query`/`news_query`/`ratings_query`, `format_section`), поэтому переключение не меняет
+то, что видит LLM.
+
+Переменные окружения MCP-сервера: `PERPLEXICA_URL`, `PERPLEXICA_CHAT_PROVIDER`,
+`PERPLEXICA_CHAT_MODEL`, `PERPLEXICA_EMBEDDING_PROVIDER`, `PERPLEXICA_EMBEDDING_MODEL`,
+`PERPLEXICA_TIMEOUT_SECS`. На стороне бота: `PERPLEXICA_MCP_SCRIPT` (путь к скрипту),
+`PERPLEXICA_MCP_PYTHON` (интерпретатор, по умолчанию `python3`).
+
+Самопроверка сервера без запущенной Perplexica:
+
+```bash
+python3 trader-bot/mcp-perplexica/server.py --selftest
+```
+
 ### PerplexicaProvider
 
 Основной класс для работы с Perplexica API.
@@ -379,7 +410,6 @@ curl -N -X POST http://localhost:3000/api/search \
 ## Тесты
 
 ```bash
-cargo test -p mcp-client
 ```
 
 ## Ссылки

@@ -4,6 +4,7 @@ use crate::analysis::{
     TechnicalAnalysis, Trend,
 };
 use crate::config::RiskManagementConfig;
+use crate::core::OrderType;
 use crate::mcp::llm_provider::LlmProvider;
 use crate::mcp::ollama::OllamaProvider;
 use anyhow::Result;
@@ -53,6 +54,14 @@ pub struct TradingDecision {
     pub time_horizon: TimeHorizon,
     pub current_position: Option<i32>, // Current position in lots (for Sell)
     pub current_price: f64,            // Current instrument price
+    /// How to execute: `Limit` at `entry_price` (default) or `Market`. Comes
+    /// from strategies that schedule fixed actions (interval).
+    #[serde(default)]
+    pub order_type: OrderType,
+    /// Exact lot count to trade, bypassing balance-based sizing (interval
+    /// config: "each interval order is for N lots").
+    #[serde(default)]
+    pub fixed_quantity: Option<i32>,
 }
 
 /// Action type
@@ -85,7 +94,13 @@ pub struct DecisionContext {
     pub risk_config: Option<RiskManagementConfig>,
     pub max_position_pct: f64,
     pub market_regime: MarketRegime,
+    /// Current account drawdown in percent against the daily baseline, when
+    /// known; feeds the risk agent's drawdown check.
+    pub drawdown_pct: Option<f64>,
     pub candles: Vec<crate::client::order_book::OrderBookLevel>,
+    /// Merged Perplexica research (company info, news, analyst ratings) as a
+    /// typed report (plan 08); the prompt renders `report.prompt_text()`.
+    pub market_research: Option<crate::agent::research_report::ResearchReport>,
 }
 
 /// Current position
@@ -121,36 +136,47 @@ impl TradingAgent {
         })
     }
 
+    /// Model backing this agent, used as the provider label in decision memory.
+    pub fn model_name(&self) -> &str {
+        &self.model_name
+    }
+
     /// Make trading decision
     pub async fn make_decision(&self, context: DecisionContext) -> Result<TradingDecision> {
         let prompt = self.build_decision_prompt(&context);
         let llm_response = self.llm_query.query(prompt).await?;
         let decision = self.parse_llm_response(&llm_response, &context)?;
-
-        self.record_decision(&decision, "llm").await;
-
         Ok(decision)
     }
 
     /// Fast decision without LLM (rule-based)
-    pub async fn make_rule_based_decision(&self, context: DecisionContext) -> Result<TradingDecision> {
+    pub async fn make_rule_based_decision(
+        &self,
+        context: DecisionContext,
+    ) -> Result<TradingDecision> {
         let mut action = Action::Hold;
         let mut confidence = 0.5;
         let mut rationale_parts = Vec::new();
         let mut risks = Vec::new();
+        // Sentiment evidence is directional, but the direction is not known yet
+        // (news and fundamentals are read before the technical block picks a
+        // side). Accumulate the signed evidence here and apply it once the
+        // action is fixed, so bad news weakens a Buy and strengthens a Sell
+        // instead of weakening both.
+        let mut sentiment_bias = 0.0;
 
         // News analysis
         if let Some(news) = &context.news_sentiment {
             match news.overall_sentiment {
                 Sentiment::Positive => {
-                    confidence += 0.1;
+                    sentiment_bias += 0.1;
                     rationale_parts.push(format!(
                         "Positive news flow (score: {:.2}, articles: {})",
                         news.sentiment_score, news.articles_count
                     ));
                 }
                 Sentiment::Negative => {
-                    confidence -= 0.1;
+                    sentiment_bias -= 0.1;
                     risks.push("Negative news flow".to_string());
                     rationale_parts.push(format!(
                         "Negative news flow (score: {:.2})",
@@ -217,15 +243,18 @@ impl TradingAgent {
                 }
             }
 
-            // Levels
-            if !tech.support_levels.is_empty()
-                && let Some(&support) = tech.support_levels.first()
-                && context.current_price <= support * 1.05
+            // Levels. A wide band around the support turned into a Buy on almost
+            // every tick: in sideways markets the nearest level is always within
+            // range/5, and 0.5 base + 0.1 cleared `min_confidence` exactly. Only
+            // a price sitting *on* support (0.5%) with an oversold RSI counts.
+            if let Some(&support) = tech.support_levels.first()
+                && context.current_price <= support * (1.0 + SUPPORT_PROXIMITY)
+                && tech.rsi.is_some_and(|rsi| rsi < SUPPORT_RSI_MAX)
             {
-                rationale_parts.push(format!("Price at support: {:.2}", support));
+                rationale_parts.push(format!("Price at support: {:.2} (RSI oversold)", support));
                 if action == Action::Hold {
                     action = Action::Buy;
-                    confidence += 0.1;
+                    sentiment_bias += 0.1;
                 }
             }
         }
@@ -234,7 +263,7 @@ impl TradingAgent {
         if let Some(fund) = &context.fundamental_analysis {
             match fund.rating {
                 CompanyRating::Excellent => {
-                    confidence += 0.15;
+                    sentiment_bias += 0.15;
                     rationale_parts.push(format!(
                         "Excellent fundamentals (score: {:.1})",
                         fund.overall_score
@@ -244,14 +273,14 @@ impl TradingAgent {
                     }
                 }
                 CompanyRating::Good => {
-                    confidence += 0.1;
+                    sentiment_bias += 0.1;
                     rationale_parts.push(format!(
                         "Good fundamentals (score: {:.1})",
                         fund.overall_score
                     ));
                 }
                 CompanyRating::Poor | CompanyRating::VeryPoor => {
-                    confidence -= 0.1;
+                    sentiment_bias -= 0.1;
                     risks.push("Weak fundamentals".to_string());
                 }
                 _ => {}
@@ -262,6 +291,11 @@ impl TradingAgent {
                 risks.extend(fund.key_risks.iter().take(3).cloned());
             }
         }
+
+        // Sentiment supports a side, it does not create one: apply the signed
+        // evidence to the confidence of the chosen action. Hold keeps 0.5 —
+        // no trade is being taken, so there is nothing to be confident about.
+        confidence += sentiment_bias * action_sign(&action);
 
         // Calculate position size
         let position_size_pct = self.calculate_position_size(&context, &action, confidence);
@@ -282,6 +316,8 @@ impl TradingAgent {
         let current_position = context.current_position.as_ref().map(|p| p.quantity);
 
         let decision = TradingDecision {
+            order_type: OrderType::Limit,
+            fixed_quantity: None,
             ticker: context.ticker,
             action,
             confidence,
@@ -295,8 +331,6 @@ impl TradingAgent {
             current_position,
             current_price: context.current_price,
         };
-
-        self.record_decision(&decision, "rule-based").await;
 
         Ok(decision)
     }
@@ -357,7 +391,7 @@ impl TradingAgent {
         risk_config: &Option<RiskManagementConfig>,
     ) -> (Option<f64>, Option<f64>) {
         let (sl_pct, tp_pct) = if let Some(config) = risk_config {
-            (config.stop_loss_pct, config.take_profit_pct)
+            config.sl_tp_fractions()
         } else {
             (0.03, 0.10) // Default values
         };
@@ -397,22 +431,42 @@ impl TradingAgent {
         TimeHorizon::Medium
     }
 
-    /// Record a decision into dual memory (RAM + flash)
-    async fn record_decision(&self, decision: &TradingDecision, provider: &str) {
+    /// Record an *accepted* decision into dual memory (RAM + flash).
+    ///
+    /// Called by the runtime only after the broker accepted the order: a decision
+    /// that never reached the exchange is not a trade, and recording it up front
+    /// filled the memory with entries that could never be closed.
+    /// Lock is dropped before I/O so the guard never crosses an await.
+    pub async fn record_accepted(&self, decision: &TradingDecision, provider: &str) {
         if decision.action == Action::Hold {
             return;
         }
-        if let Ok(mut memory) = self.memory.write() {
-            let record = DecisionRecord::new(
-                &decision.ticker,
-                decision.action.clone(),
-                decision.confidence,
-                decision.current_price,
-                decision.stop_loss,
-                &decision.rationale,
-                provider,
-            );
-            let _ = memory.add(record).await;
+        let record = DecisionRecord::new(
+            &decision.ticker,
+            decision.action.clone(),
+            decision.confidence,
+            decision.current_price,
+            decision.stop_loss,
+            &decision.rationale,
+            provider,
+        );
+        let save_handle = {
+            if let Ok(mut memory) = self.memory.write() {
+                memory.push_in_memory(record.clone());
+                memory.path().map(|p| {
+                    (
+                        p.to_path_buf(),
+                        memory.records().iter().cloned().collect::<Vec<_>>(),
+                    )
+                })
+            } else {
+                None
+            }
+        };
+        if let Some((path, records)) = save_handle
+            && let Ok(json) = serde_json::to_string_pretty(&records)
+        {
+            let _ = tokio::fs::write(&path, json).await;
         }
     }
 
@@ -440,6 +494,14 @@ impl TradingAgent {
                 }
             }
             prompt.push('\n');
+        }
+
+        // Market research (Perplexica) — sits next to NEWS so the model weighs
+        // the FinBERT signal and the web context together.
+        if let Some(research) = &context.market_research {
+            prompt.push_str("MARKET RESEARCH (Perplexica):\n");
+            prompt.push_str(research.prompt_text());
+            prompt.push_str("\n\n");
         }
 
         // Technical analysis
@@ -567,19 +629,7 @@ impl TradingAgent {
         content: &str,
         context: &DecisionContext,
     ) -> Result<TradingDecision> {
-        // Find JSON in response
-        let json_start = content
-            .find('{')
-            .ok_or_else(|| anyhow::anyhow!("No JSON found in LLM response"))?;
-        let json_end = content
-            .rfind('}')
-            .ok_or_else(|| anyhow::anyhow!("No closing JSON symbol found"))?;
-
-        if json_start > json_end {
-            anyhow::bail!("Invalid JSON: opening brace after closing brace");
-        }
-
-        let json_str = &content[json_start..=json_end];
+        let json_str = crate::mcp::llm_provider::extract_json_block(content)?;
 
         // Parse JSON with error handling
         let parsed: serde_json::Value = serde_json::from_str(json_str)
@@ -619,10 +669,25 @@ impl TradingAgent {
             _ => TimeHorizon::Medium,
         };
 
+        // The LLM is untrusted input: clamp size/confidence, drop absurd levels.
+        let (action, confidence, position_size_pct, entry_price, stop_loss, take_profit) =
+            sanitize_llm_levels(
+                action,
+                confidence,
+                position_size_pct,
+                entry_price,
+                stop_loss,
+                take_profit,
+                context.current_price,
+                context.max_position_pct,
+            );
+
         // Get current position in lots
         let current_position = context.current_position.as_ref().map(|p| p.quantity);
 
         Ok(TradingDecision {
+            order_type: OrderType::Limit,
+            fixed_quantity: None,
             ticker: context.ticker.clone(),
             action,
             confidence,
@@ -639,8 +704,103 @@ impl TradingAgent {
     }
 }
 
+/// Max distance of an LLM-proposed entry from the market price.
+const MAX_ENTRY_DEVIATION: f64 = 0.05;
+
+/// How close to support a price must sit to count as "at support" (0.5%).
+/// The rule used to use 5%, which fires on almost every price.
+const SUPPORT_PROXIMITY: f64 = 0.005;
+
+/// RSI below which a price at support is worth buying (oversold).
+const SUPPORT_RSI_MAX: f64 = 40.0;
+
+/// Which way a piece of sentiment evidence pushes a decision: +1 when the
+/// action profits from bullish news, -1 when it profits from bearish news,
+/// 0 for Hold (no position is taken, so nothing supports it).
+fn action_sign(action: &Action) -> f64 {
+    match action {
+        Action::Buy => 1.0,
+        Action::Sell => -1.0,
+        Action::Hold => 0.0,
+    }
+}
+
+/// Bound LLM output to what risk config allows. Size is capped at
+/// `max_position_pct`, entry must sit within `MAX_ENTRY_DEVIATION` of market,
+/// SL/TP on the wrong side of entry are dropped. No market price → Hold.
+#[allow(clippy::too_many_arguments)]
+fn sanitize_llm_levels(
+    action: Action,
+    confidence: f64,
+    size_pct: f64,
+    entry: Option<f64>,
+    stop_loss: Option<f64>,
+    take_profit: Option<f64>,
+    price: f64,
+    max_position_pct: f64,
+) -> (Action, f64, f64, Option<f64>, Option<f64>, Option<f64>) {
+    let finite01 = |v: f64| {
+        if v.is_finite() {
+            v.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    };
+    let confidence = finite01(confidence);
+    let size_pct = finite01(size_pct).min(max_position_pct.max(0.0));
+    if !(price.is_finite() && price > 0.0) {
+        return (Action::Hold, confidence, 0.0, None, None, None);
+    }
+    let entry = entry.filter(|e| e.is_finite() && (e - price).abs() / price <= MAX_ENTRY_DEVIATION);
+    let base = entry.unwrap_or(price);
+    let below = |l: &f64| l.is_finite() && *l > 0.0 && *l < base;
+    let above = |l: &f64| l.is_finite() && *l > base;
+    let (stop_loss, take_profit) = match action {
+        Action::Buy => (stop_loss.filter(below), take_profit.filter(above)),
+        Action::Sell => (stop_loss.filter(above), take_profit.filter(below)),
+        _ => (stop_loss, take_profit),
+    };
+    (action, confidence, size_pct, entry, stop_loss, take_profit)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sanitize_llm_levels_bounds_untrusted_output() {
+        use super::{Action, sanitize_llm_levels};
+        // Oversized, far entry, inverted SL/TP on a Buy.
+        let (a, c, size, entry, sl, tp) = sanitize_llm_levels(
+            Action::Buy,
+            1.7,
+            1.0,
+            Some(150.0),
+            Some(110.0),
+            Some(90.0),
+            100.0,
+            0.15,
+        );
+        assert!(matches!(a, Action::Buy));
+        assert_eq!((c, size, entry, sl, tp), (1.0, 0.15, None, None, None));
+        // Sane Sell keeps its levels.
+        let (_, _, size, entry, sl, tp) = sanitize_llm_levels(
+            Action::Sell,
+            0.8,
+            0.1,
+            Some(101.0),
+            Some(105.0),
+            Some(95.0),
+            100.0,
+            0.15,
+        );
+        assert_eq!(
+            (size, entry, sl, tp),
+            (0.1, Some(101.0), Some(105.0), Some(95.0))
+        );
+        // No market price → never trade.
+        let (a, ..) = sanitize_llm_levels(Action::Buy, 0.9, 0.1, None, None, None, 0.0, 0.15);
+        assert!(matches!(a, Action::Hold));
+    }
+
     use super::*;
     use async_trait::async_trait;
 
@@ -675,6 +835,7 @@ mod tests {
 
     fn context_basic(ticker: &str, price: f64) -> DecisionContext {
         DecisionContext {
+            drawdown_pct: None,
             ticker: ticker.to_string(),
             company_name: "Test Co".to_string(),
             current_price: price,
@@ -687,7 +848,34 @@ mod tests {
             max_position_pct: 0.15,
             market_regime: MarketRegime::Quiet,
             candles: vec![],
+            market_research: None,
         }
+    }
+
+    #[test]
+    fn prompt_includes_market_research_section_when_present() {
+        let agent = make_mock_agent("{}");
+        let mut ctx = context_basic("SBER", 100.0);
+        ctx.market_research = Some(
+            crate::agent::research_report::ResearchReport::from_legacy_text(
+                "SBER",
+                "Company X beat earnings estimates.",
+                &[],
+            ),
+        );
+
+        let prompt = agent.build_decision_prompt(&ctx);
+        assert!(prompt.contains("MARKET RESEARCH (Perplexica):"));
+        assert!(prompt.contains("Company X beat earnings estimates."));
+    }
+
+    #[test]
+    fn prompt_omits_market_research_section_when_absent() {
+        let agent = make_mock_agent("{}");
+        let ctx = context_basic("SBER", 100.0);
+
+        let prompt = agent.build_decision_prompt(&ctx);
+        assert!(!prompt.contains("MARKET RESEARCH"));
     }
 
     // ─── LLM decision tests with mock provider ─────────────────────────
@@ -799,7 +987,7 @@ mod tests {
         let result = agent.make_decision(ctx).await;
         assert!(result.is_err());
         assert!(
-            result.unwrap_err().to_string().contains("No JSON found"),
+            result.unwrap_err().to_string().contains("No JSON object"),
             "Expected JSON parse error"
         );
     }
@@ -871,6 +1059,7 @@ mod tests {
         let json = r#"{"action":"SELL","confidence":0.6,"entry_price":null,"position_size_pct":0.0,"stop_loss":null,"take_profit":null,"rationale":"Take profit","risks":[],"time_horizon":"SHORT"}"#;
         let agent = make_mock_agent(json);
         let ctx = DecisionContext {
+            drawdown_pct: None,
             current_position: Some(CurrentPosition {
                 quantity: 42,
                 average_price: 90.0,
@@ -881,5 +1070,178 @@ mod tests {
 
         let decision = agent.make_decision(ctx).await.unwrap();
         assert_eq!(decision.current_position, Some(42));
+    }
+
+    // ─── rule-based signal quality ─────────────────────────────────────
+
+    fn tech(
+        trend: Trend,
+        recommendation: Recommendation,
+        rsi: Option<f64>,
+        support: f64,
+    ) -> TechnicalAnalysis {
+        TechnicalAnalysis {
+            ticker: "SBER".to_string(),
+            timestamp: chrono::Utc::now(),
+            current_price: 100.0,
+            trend,
+            rsi,
+            macd: None,
+            bollinger: None,
+            volume_analysis: crate::analysis::VolumeAnalysis {
+                current_volume: 1000.0,
+                avg_volume: 1000.0,
+                volume_ratio: 1.0,
+                is_unusual: false,
+            },
+            support_levels: vec![support],
+            resistance_levels: vec![110.0],
+            recommendation,
+        }
+    }
+
+    fn news(sentiment: Sentiment) -> NewsSentiment {
+        let score = match sentiment {
+            Sentiment::Positive => 0.6,
+            Sentiment::Negative => -0.6,
+            Sentiment::Neutral => 0.0,
+        };
+        NewsSentiment {
+            ticker: "SBER".to_string(),
+            overall_sentiment: sentiment,
+            sentiment_score: score,
+            articles_count: 1,
+            articles: vec![],
+            key_events: vec![],
+        }
+    }
+
+    /// Support 4% below the price: the old 5% band fired Buy here, and in a
+    /// sideways market the nearest level is almost always that close.
+    #[tokio::test]
+    async fn support_four_percent_away_in_sideways_does_not_buy() {
+        let agent = make_mock_agent("{}");
+        let ctx = DecisionContext {
+            drawdown_pct: None,
+            technical_analysis: Some(tech(
+                Trend::Sideways,
+                Recommendation::Hold,
+                Some(55.0),
+                // 100 / 1.04 → 4% away: outside the new 0.5% band, inside the old 5%.
+                96.15,
+            )),
+            ..context_basic("SBER", 100.0)
+        };
+        let d = agent.make_rule_based_decision(ctx).await.unwrap();
+        assert_eq!(d.action, Action::Hold);
+    }
+
+    /// On support but not oversold: a level alone is not a reason to buy.
+    #[tokio::test]
+    async fn support_without_oversold_rsi_does_not_buy() {
+        let agent = make_mock_agent("{}");
+        let ctx = DecisionContext {
+            drawdown_pct: None,
+            technical_analysis: Some(tech(
+                Trend::Sideways,
+                Recommendation::Hold,
+                Some(58.0),
+                100.0,
+            )),
+            ..context_basic("SBER", 100.0)
+        };
+        let d = agent.make_rule_based_decision(ctx).await.unwrap();
+        assert_eq!(d.action, Action::Hold);
+    }
+
+    /// On support *and* oversold: the rule still fires.
+    #[tokio::test]
+    async fn support_with_oversold_rsi_buys() {
+        let agent = make_mock_agent("{}");
+        let ctx = DecisionContext {
+            drawdown_pct: None,
+            technical_analysis: Some(tech(
+                Trend::Sideways,
+                Recommendation::Hold,
+                Some(30.0),
+                100.0,
+            )),
+            ..context_basic("SBER", 100.0)
+        };
+        let d = agent.make_rule_based_decision(ctx).await.unwrap();
+        assert_eq!(d.action, Action::Buy);
+    }
+
+    /// Bad news must weaken a Buy and strengthen a Sell. It used to weaken both,
+    /// which is backwards for a short.
+    #[tokio::test]
+    async fn negative_news_is_directional() {
+        let agent = make_mock_agent("{}");
+        let buy = |n| DecisionContext {
+            drawdown_pct: None,
+            news_sentiment: Some(news(n)),
+            technical_analysis: Some(tech(Trend::Bullish, Recommendation::Buy, Some(50.0), 90.0)),
+            ..context_basic("SBER", 100.0)
+        };
+        let sell = |n| DecisionContext {
+            drawdown_pct: None,
+            news_sentiment: Some(news(n)),
+            technical_analysis: Some(tech(Trend::Bearish, Recommendation::Sell, Some(50.0), 90.0)),
+            ..context_basic("SBER", 100.0)
+        };
+
+        let buy_bad = agent
+            .make_rule_based_decision(buy(Sentiment::Negative))
+            .await
+            .unwrap();
+        let buy_neutral = agent
+            .make_rule_based_decision(buy(Sentiment::Neutral))
+            .await
+            .unwrap();
+        assert_eq!(buy_bad.action, Action::Buy);
+        assert!(
+            buy_bad.confidence < buy_neutral.confidence,
+            "bad news must lower Buy confidence: {} vs {}",
+            buy_bad.confidence,
+            buy_neutral.confidence
+        );
+
+        let sell_bad = agent
+            .make_rule_based_decision(sell(Sentiment::Negative))
+            .await
+            .unwrap();
+        let sell_neutral = agent
+            .make_rule_based_decision(sell(Sentiment::Neutral))
+            .await
+            .unwrap();
+        assert_eq!(sell_bad.action, Action::Sell);
+        assert!(
+            sell_bad.confidence > sell_neutral.confidence,
+            "bad news must raise Sell confidence: {} vs {}",
+            sell_bad.confidence,
+            sell_neutral.confidence
+        );
+    }
+
+    /// An accepted order is what gets recorded — the old code wrote at decision
+    /// time, before any gate or order, so rejected ideas stayed in memory open.
+    #[tokio::test]
+    async fn decisions_are_recorded_only_on_record_accepted() {
+        let agent = make_mock_agent("{}");
+        let ctx = DecisionContext {
+            drawdown_pct: None,
+            technical_analysis: Some(tech(Trend::Bullish, Recommendation::Buy, Some(50.0), 90.0)),
+            ..context_basic("SBER", 100.0)
+        };
+        let decision = agent.make_rule_based_decision(ctx).await.unwrap();
+        assert_eq!(decision.action, Action::Buy);
+        assert_eq!(
+            agent.memory.read().unwrap().total_trades(),
+            0,
+            "a decision alone is not a trade"
+        );
+
+        agent.record_accepted(&decision, "rule-based").await;
+        assert_eq!(agent.memory.read().unwrap().total_trades(), 1);
     }
 }
