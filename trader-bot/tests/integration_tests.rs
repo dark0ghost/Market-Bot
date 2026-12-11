@@ -7,7 +7,7 @@ use trader_bot::error::BotError;
 /// Integration test for Sentiment analysis
 #[test]
 fn test_sentiment_analysis_integration() {
-    use trader_bot::analysis::{NewsArticle, Sentiment};
+    use mb_analysis::{NewsArticle, Sentiment};
 
     let articles = [
         NewsArticle {
@@ -54,8 +54,8 @@ fn test_sentiment_analysis_integration() {
 /// Integration test for Grid strategy
 #[test]
 fn test_grid_strategy_integration() {
-    use trader_bot::config::GridConfig;
-    use trader_bot::strategy::{GridStrategy, OrderSide};
+    use mb_config::GridConfig;
+    use mb_strategy::{GridStrategy, OrderSide};
 
     let config = GridConfig {
         lower_price: 100.0,
@@ -187,7 +187,7 @@ fn test_fundamental_analyzer_integration() {
     let result = analyzer.analyze(
         "TINK",
         "Tinkoff",
-        trader_bot::analysis::fundamental::FundamentalMetrics {
+        mb_analysis::fundamental::FundamentalMetrics {
             valuation,
             profitability,
             financial_health,
@@ -210,8 +210,8 @@ fn test_fundamental_analyzer_integration() {
 /// Integration test for GridState and RebalanceResult
 #[test]
 fn test_grid_state_rebalance_integration() {
-    use trader_bot::strategy::grid_executor::RebalanceResult;
-    use trader_bot::strategy::{GridLevel, GridState, OrderSide};
+    use mb_strategy::grid_executor::RebalanceResult;
+    use mb_strategy::{GridLevel, GridState, OrderSide};
     let mut state = GridState {
         ticker: "TINK".to_string(),
         figi: "BBG000B9XRY4".to_string(),
@@ -254,7 +254,7 @@ fn test_grid_state_rebalance_integration() {
 /// Integration test for VolumeAnalysis
 #[test]
 fn test_volume_analysis_integration() {
-    use trader_bot::analysis::technical::VolumeAnalysis;
+    use mb_analysis::technical::VolumeAnalysis;
 
     let normal = VolumeAnalysis {
         current_volume: 500.0,
@@ -280,7 +280,7 @@ fn test_volume_analysis_integration() {
 /// Integration test for Recommendation
 #[test]
 fn test_recommendation_integration() {
-    use trader_bot::analysis::Recommendation;
+    use mb_analysis::Recommendation;
     let recommendations = vec![
         Recommendation::StrongBuy,
         Recommendation::Buy,
@@ -298,7 +298,7 @@ fn test_recommendation_integration() {
 /// Integration test for NewsSentiment
 #[test]
 fn test_news_sentiment_integration() {
-    use trader_bot::analysis::{NewsArticle, NewsSentiment, Sentiment};
+    use mb_analysis::{NewsArticle, NewsSentiment, Sentiment};
 
     let sentiment = NewsSentiment {
         ticker: "TINK".to_string(),
@@ -326,16 +326,14 @@ fn test_news_sentiment_integration() {
 /// End-to-end scenarios: MockBroker/mock LLM -> agent decision -> risk gate -> execution.
 mod end_to_end {
     use async_trait::async_trait;
+    use mb_analysis::MarketRegime;
+    use mb_config::RiskManagementConfig;
+    use mb_core::{OrderAction, OrderStatus};
+    use mb_decision::agent::{Action, DecisionContext, LlmQuery, TradingAgent};
+    use mb_execution::ExecutionProvider;
+    use mb_execution::{PreTradeCheck, PreTradeInput, TradingExecutor, evaluate_pre_trade};
     use std::sync::Arc;
     use trader_bot::OrderResult;
-    use trader_bot::agent::{Action, DecisionContext, LlmQuery, TradingAgent};
-    use trader_bot::analysis::MarketRegime;
-    use trader_bot::config::RiskManagementConfig;
-    use trader_bot::core::{OrderAction, OrderStatus};
-    use trader_bot::execution::{
-        PreTradeCheck, PreTradeInput, TradingExecutor, evaluate_pre_trade,
-    };
-    use trader_bot::provider::ExecutionProvider;
 
     struct StubLlm(String);
 
@@ -515,7 +513,7 @@ mod end_to_end {
 
         let mut ctx = base_context();
         ctx.market_research = Some(
-            trader_bot::agent::research_report::ResearchReport::from_legacy_text(
+            mb_research::research_report::ResearchReport::from_legacy_text(
                 "SBER",
                 "Analysts expect a strong Q3 for Sberbank.",
                 &[],
@@ -535,13 +533,11 @@ mod end_to_end {
     /// before it can size a position, mirroring the Agent-mode risk gate above.
     #[test]
     fn supervisor_mode_risk_agent_blocks_a_weak_proposal() {
+        use mb_decision::agent::multi_agent::{AnalystProposal, RiskAgent};
+        use mb_decision::provider::prediction::Prediction;
         use std::collections::HashMap;
-        use trader_bot::agent::multi_agent::{AnalystProposal, RiskAgent};
-        use trader_bot::provider::prediction::Prediction;
 
-        use trader_bot::analysis::technical::{
-            Recommendation, TechnicalAnalysis, Trend, VolumeAnalysis,
-        };
+        use mb_analysis::technical::{Recommendation, TechnicalAnalysis, Trend, VolumeAnalysis};
 
         let risk_agent = RiskAgent::new(0.2);
         let mut ctx = base_context();

@@ -15,7 +15,7 @@ impl ZScorePredictor {
     }
 
     pub async fn predict(&self, ctx: &PredictionContext) -> Result<Prediction> {
-        let closes: Vec<f64> = ctx.candles.iter().map(|c| c.price).collect();
+        let closes: Vec<f64> = ctx.candles.iter().map(|c| c.close).collect();
         let mut features = HashMap::new();
 
         let (z_score, action, conviction, rationale) = if closes.len() < self.lookback {
@@ -71,16 +71,21 @@ impl ZScorePredictor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mb_broker::client::order_book::OrderBookLevel;
+    use mb_core::Candle;
 
     fn ctx_with_prices(prices: &[f64], current_price: f64) -> PredictionContext {
         let mut ctx = PredictionContext::new("SBER");
         ctx.current_price = current_price;
         ctx.candles = prices
             .iter()
-            .map(|&p| OrderBookLevel {
-                price: p,
-                quantity: 0,
+            .map(|&p| Candle {
+                open: p,
+                high: p,
+                low: p,
+                close: p,
+                volume: 0.0,
+                time: chrono::Utc::now(),
+                ticker: "SBER".to_string(),
             })
             .collect();
         ctx

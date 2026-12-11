@@ -27,11 +27,6 @@ pub struct ResearchGraphConfig {
     /// Graph recursion limit (plan+search+assess steps per cycle).
     #[serde(default = "default_research_max_steps")]
     pub max_steps: u64,
-    /// Reserved for SQLite checkpoints. Currently unused: langgraph 0.2.5's
-    /// `sqlite` feature pins a vulnerable `libsqlite3-sys`, so the runner uses
-    /// in-memory checkpoints (see `research_graph::ResearchGraphRunner`).
-    #[serde(default = "default_research_checkpoint_db")]
-    pub checkpoint_db: String,
 }
 
 fn default_research_redis_url() -> String {
@@ -59,11 +54,6 @@ impl Default for ResearchGraphConfig {
             token_budget: default_research_token_budget(),
             tokens_per_day: default_research_tokens_per_day(),
             max_steps: default_research_max_steps(),
-            checkpoint_db: default_research_checkpoint_db(),
         }
     }
-}
-
-fn default_research_checkpoint_db() -> String {
-    "data/research_checkpoints.db".to_string()
 }

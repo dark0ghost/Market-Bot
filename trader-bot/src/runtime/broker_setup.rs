@@ -4,10 +4,10 @@ use anyhow::{Result, anyhow};
 use std::env;
 use std::sync::Arc;
 
+use mb_broker::{FinamBroker, MockBroker, TinkoffBroker};
+use mb_config::{AccountConfig, Credential, SandboxConfig, WorkingMode};
+use mb_core::Broker;
 use t_invest_sdk::TInvestSdk;
-use trader_bot::broker::{FinamBroker, MockBroker, TinkoffBroker};
-use trader_bot::config::{AccountConfig, Credential, SandboxConfig, WorkingMode};
-use trader_bot::core::Broker;
 
 /// A broker instance plus the raw Tinkoff SDK when one is available (Grid bots
 /// and candle-history readers need it directly).

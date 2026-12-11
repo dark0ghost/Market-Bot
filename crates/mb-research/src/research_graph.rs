@@ -642,7 +642,7 @@ impl ResearchGraphRunner {
         // In-memory checkpoints only: langgraph 0.2.5's `sqlite` feature pulls
         // `sqlx` 0.8, whose bundled `libsqlite3-sys` 0.30 has an unfixed CVE.
         // Once langgraph moves to sqlx 0.9+, switch to `SqliteSaver` here and
-        // restore `[research].checkpoint_db` as the file path.
+        // add a checkpoint path back to `ResearchGraphConfig`.
         let checkpointer: Option<Arc<dyn BaseCheckpointSaver>> =
             Some(Arc::new(langgraph::checkpoint::InMemorySaver::default()));
         let graph = ResearchGraph::new(tools, synth, limits, checkpointer, cfg.max_steps)?;

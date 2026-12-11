@@ -825,9 +825,14 @@ mod tests {
         // Oversold RSI → the technical and z-score providers have something to say
         // even though the LLM provider is unreachable.
         ctx.candles = (0..30)
-            .map(|i| mb_broker::client::order_book::OrderBookLevel {
-                price: 100.0 - i as f64,
-                quantity: 1,
+            .map(|i| mb_core::Candle {
+                open: 100.0 - i as f64,
+                high: 100.0 - i as f64,
+                low: 100.0 - i as f64,
+                close: 100.0 - i as f64,
+                volume: 1.0,
+                time: chrono::Utc::now(),
+                ticker: "SBER".to_string(),
             })
             .collect();
         ctx

@@ -6,10 +6,8 @@
 
 use std::sync::Arc;
 
-use trader_bot::broker::t_invest_mcp::{
-    EXPECTED_DATA_TOOLS, PROD_URL, SANDBOX_URL, TInvestMcpData,
-};
-use trader_bot::mcp::client::{McpClient, McpTransport};
+use mb_broker::t_invest_mcp::{EXPECTED_DATA_TOOLS, PROD_URL, SANDBOX_URL, TInvestMcpData};
+use mb_mcp::client::{McpClient, McpTransport};
 
 fn endpoint() -> &'static str {
     if std::env::var("TINKOFF_MCP_SANDBOX").is_ok() {
@@ -48,7 +46,7 @@ async fn t_invest_mcp_data_read_only() {
     let data = data_client().await;
 
     let candles = data
-        .candles("SBER", trader_bot::core::CandleInterval::Day1, 30)
+        .candles("SBER", mb_core::CandleInterval::Day1, 30)
         .await
         .expect("candles");
     println!("candles: {}", candles.len());

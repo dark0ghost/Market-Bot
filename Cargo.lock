@@ -1734,7 +1734,6 @@ dependencies = [
  "llm-pipeline",
  "log",
  "mb-analysis",
- "mb-broker",
  "mb-core",
  "mb-mcp",
  "mb-ml",

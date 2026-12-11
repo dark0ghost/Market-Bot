@@ -1,11 +1,11 @@
 //! Translating a `TradingDecision` into broker-side calls (order + SL/TP stops).
 
 use anyhow::{Result, anyhow};
-use std::sync::Arc;
-use trader_bot::agent::{self, Action};
-use trader_bot::core::{
+use mb_core::{
     Broker, OrderAction, OrderRequest, OrderStatus, OrderType, StopOrderKind, StopOrderRequest,
 };
+use mb_decision::agent::{self, Action};
+use std::sync::Arc;
 
 use crate::runtime::order_sizing::calc_order_quantity;
 
@@ -290,7 +290,7 @@ pub async fn close_position(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use trader_bot::broker::MockBroker;
+    use mb_broker::MockBroker;
 
     fn buy_decision(price: f64) -> agent::TradingDecision {
         agent::TradingDecision {

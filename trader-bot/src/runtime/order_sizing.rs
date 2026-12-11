@@ -1,7 +1,7 @@
 //! Pure functions for converting a decision into an order quantity.
 
-use trader_bot::agent::{self, Action};
-use trader_bot::core::OrderType;
+use mb_core::OrderType;
+use mb_decision::agent::{self, Action};
 
 /// Convert a decision into an order quantity (in units/lots).
 ///

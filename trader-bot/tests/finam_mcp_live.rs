@@ -1,7 +1,7 @@
 //! Live check against the real Finam MCP server (needs `uvx` + network).
 //! Run: cargo test -p trader-bot --test finam_mcp_live -- --ignored
 
-use trader_bot::mcp::client::{McpClient, McpTransport};
+use mb_mcp::client::{McpClient, McpTransport};
 
 #[tokio::test]
 #[ignore]
@@ -31,7 +31,7 @@ async fn finam_mcp_stdio_lists_expected_tools() {
     // client calls. Trading tools (`order_place_order`, ...) are NOT expected —
     // Finam does not provide account management over MCP (2026-12-11); all
     // order-placement code was removed from the adapter.
-    use trader_bot::broker::finam_mcp::EXPECTED_DATA_TOOLS;
+    use mb_broker::finam_mcp::EXPECTED_DATA_TOOLS;
     for tool in EXPECTED_DATA_TOOLS {
         if !names.iter().any(|n| n == tool) {
             panic!("expected data tool missing: {tool} (server exposes: {names:?})");

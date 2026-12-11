@@ -1,13 +1,13 @@
 //! Strategy construction per account (Grid/AI/Interval/Momentum/MeanReversion).
 
-use std::sync::Arc;
-use trader_bot::agent::TradingAgent;
-use trader_bot::config::{self, AccountConfig, StrategyType};
-use trader_bot::core::Strategy;
-use trader_bot::strategy::{
+use mb_config::{AccountConfig, StrategyType};
+use mb_core::Strategy;
+use mb_decision::agent::TradingAgent;
+use mb_strategy::{
     AiStrategy, GridStrategy, IntervalStrategy, MeanReversionStrategy, MomentumStrategy,
     MultiStrategy,
 };
+use std::sync::Arc;
 
 pub fn create_strategy(account: &AccountConfig, agent: Arc<TradingAgent>) -> Box<dyn Strategy> {
     let aid = account.account_id.clone().unwrap_or_default();
@@ -21,7 +21,7 @@ pub fn create_strategy(account: &AccountConfig, agent: Arc<TradingAgent>) -> Box
                     .parameters
                     .grid_config
                     .clone()
-                    .unwrap_or(config::GridConfig {
+                    .unwrap_or(mb_config::GridConfig {
                         lower_price: 100.0,
                         upper_price: 200.0,
                         grid_levels: 11,
@@ -79,8 +79,8 @@ pub fn create_strategy(account: &AccountConfig, agent: Arc<TradingAgent>) -> Box
 
 /// `--replay <csv>`: backtest the first rule-based account on its first
 /// enabled instrument and print the report. The LLM is never called.
-pub async fn replay(cfg: &config::TradingConfig, csv: &str) -> anyhow::Result<()> {
-    use trader_bot::backtest::{Costs, ReplayBroker, load_csv, run};
+pub async fn replay(cfg: &mb_config::TradingConfig, csv: &str) -> anyhow::Result<()> {
+    use mb_backtest::{Costs, ReplayBroker, load_csv, run};
 
     let account = cfg
         .accounts
@@ -96,7 +96,7 @@ pub async fn replay(cfg: &config::TradingConfig, csv: &str) -> anyhow::Result<()
         .ok_or_else(|| anyhow::anyhow!("account has no enabled instrument"))?;
 
     let agent = Arc::new(TradingAgent::new(
-        Box::new(trader_bot::agent::OllamaQuery::new(Default::default())),
+        Box::new(mb_decision::agent::OllamaQuery::new(Default::default())),
         "replay".to_string(),
         None,
     )?);

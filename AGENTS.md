@@ -66,16 +66,7 @@ ai-trade-bot/
 │   │   ├── main.rs              # Entry point, wires everything
 │   │   ├── runtime/             # Account runner, broker setup, order sizing
 │   │   ├── logging/             # Polymorphic logging infrastructure
-│   │   ├── error.rs             # BotError
-│   │   ├── agent/               # Re-export shim -> mb-decision + mb-research
-│   │   ├── broker/              # Re-export shim -> mb-broker
-│   │   ├── provider/            # Re-export shim -> mb-decision / mb-execution
-│   │   ├── execution/           # Re-export shim -> mb-execution
-│   │   ├── client/              # Re-export shim -> mb-broker::client
-│   │   ├── strategy/            # Re-export shim -> mb-strategy
-│   │   ├── config/              # Re-export shim -> mb-config
-│   │   ├── api/                 # Re-export shim -> mb-api
-│   │   └── backtest.rs          # Re-export shim -> mb-backtest
+│   │   └── error.rs             # BotError (root re-exports live in lib.rs)
 │   └── config/account.json
 ├── training/
 │   ├── finbert_sft/             # FinBERT SFT pipeline (PyTorch -> ONNX)

@@ -12,7 +12,6 @@ mb-core = { workspace = true }
 mb-analysis = { workspace = true }
 mb-ml = { workspace = true }
 mb-mcp = { workspace = true }
-mb-broker = { workspace = true }
 mb-research = { workspace = true }
 llm-pipeline = { workspace = true }
 anyhow = { workspace = true }

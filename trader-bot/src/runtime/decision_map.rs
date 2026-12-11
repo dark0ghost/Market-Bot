@@ -1,9 +1,9 @@
 //! Mapping between the supervisor ensemble's verdict and the agent-shaped
 //! `TradingDecision` the rest of the pipeline understands.
 
-use trader_bot::agent::multi_agent::SupervisorDecision;
-use trader_bot::agent::{self, Action, DecisionContext};
-use trader_bot::core::{OrderAction, OrderType, Signal};
+use mb_core::{OrderAction, OrderType, Signal};
+use mb_decision::agent::multi_agent::SupervisorDecision;
+use mb_decision::agent::{self, Action, DecisionContext};
 
 /// Turn a rule-based strategy [`Signal`] into the pipeline's `TradingDecision`.
 ///
@@ -114,8 +114,8 @@ pub fn supervisor_decision_to_trading(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use trader_bot::analysis::MarketRegime;
-    use trader_bot::config::RiskManagementConfig;
+    use mb_analysis::MarketRegime;
+    use mb_config::RiskManagementConfig;
 
     #[test]
     fn signal_levels_treat_config_as_percents() {

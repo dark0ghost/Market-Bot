@@ -8,6 +8,7 @@ use crate::agent::Action;
 use crate::agent::calibration::PredictionTracker;
 use anyhow::Result;
 use mb_analysis::regime::MarketRegime;
+use mb_core::Candle;
 use std::collections::HashMap;
 
 #[derive(Debug, Clone)]
@@ -29,7 +30,7 @@ pub struct PredictionContext {
     pub available_balance: f64,
     pub max_position_pct: f64,
     pub regime: MarketRegime,
-    pub candles: Vec<mb_broker::client::order_book::OrderBookLevel>,
+    pub candles: Vec<Candle>,
     pub technical: Option<mb_analysis::TechnicalAnalysis>,
     pub news: Option<mb_analysis::NewsSentiment>,
     pub fundamental: Option<mb_analysis::FundamentalAnalysis>,

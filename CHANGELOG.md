@@ -54,11 +54,28 @@
   ре-экспорты. Финальный граф:
   `mb-core → … → mb-config → mb-strategy → mb-api/mb-backtest → trader-bot`.
 
+#### Третья волна: чистка швов после сплита
+- Удалены ре-экспортные шимы `trader-bot/src/{agent,broker,provider,execution,
+  core,strategy,config,api}` и `backtest.rs`. Внутренние ссылки переведены
+  на `mb_*`-крейты; в `trader-bot` остались только `main`, `runtime`,
+  `logging`, `error` и корневые ре-экспорты типов (`trader_bot::TechnicalAnalyzer`
+  и т.п.).
+- Убрано ребро `mb-decision → mb-broker`: `DecisionContext.candles` и
+  `PredictionContext.candles` теперь `Vec<mb_core::Candle>` вместо
+  `mb_broker::client::order_book::OrderBookLevel`; z-score читает `close`.
+- Удалено поле `[research].checkpoint_db` — оно было мёртвым, пока
+  `langgraph` не перейдёт на `sqlx` 0.9+.
+- Из `trader-bot` убран `#![allow(async_fn_in_trait)]`: `async fn` в трейтах
+  больше не объявляются, trait `LogDestination` синхронный.
+- `plans/MIGRATION_STATUS.md` помечен как исторический снапшот (планы 01 и 02
+  закрыты), примеры в `docs/{ru,en}/user-guide/broker-setup.md` используют
+  `mb_broker::MockBroker`.
+
 #### План 08: чекпоинты без SQLite (безопасность зависимостей)
 - `langgraph` 0.2.5 с feature `sqlite` притягивает `sqlx` 0.8 →
   bundled `libsqlite3-sys` 0.30 (RUSTSEC-2026-0459) и `rsa` 0.9
   (RUSTSEC-2023-0071), исправленных версий у `sqlx` 0.8 нет. Feature отключён,
-  граф использует `InMemorySaver`; `[research].checkpoint_db` зарезервирован
+  граф использует `InMemorySaver`; поле `[research].checkpoint_db` удалено
   до перехода `langgraph` на `sqlx` 0.9+. `cargo audit` снова 0 уязвимостей
   (407 зависимостей вместо 472).
 

@@ -183,7 +183,7 @@ The `MockBroker` is an in-memory broker implementation for testing and paper tra
 ### Usage
 
 ```rust
-use trader_bot::broker::MockBroker;
+use mb_broker::MockBroker;
 
 let broker = MockBroker::new("test".to_string(), 1_000_000.0);
 broker.set_price("SBER", 250.0);

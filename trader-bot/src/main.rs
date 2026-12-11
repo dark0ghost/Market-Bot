@@ -1,38 +1,38 @@
-#![allow(async_fn_in_trait)]
-
 use anyhow::{Result, anyhow};
 use log::Level;
 use std::env;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use trader_bot::{api, config, logging};
+use mb_api as api;
+use mb_config as config;
+use trader_bot::logging;
 
 use llm_pipeline::OllamaProvider;
-use trader_bot::agent::{OllamaQuery, ResearchAgent, TradingAgent};
-use trader_bot::analysis::{
+use mb_analysis::{
     FinBertSentimentService, FundamentalDataService, NewsAnalyzer, NewsLlmService,
     NewsSentimentAnalyzer, RegimeDetector, TechnicalAnalyzer,
 };
-use trader_bot::config::{StrategyType, TradingConfig};
-use trader_bot::ml_inference::nlp::FinBertInference;
+use mb_config::{StrategyType, TradingConfig};
+use mb_decision::agent::{OllamaQuery, ResearchAgent, TradingAgent};
+use mb_ml::nlp::FinBertInference;
 
 mod runtime;
 
+use mb_execution::PositionTracker;
 use runtime::account_runner::{
     AccountRuntime, AiServices, rule_strategy_kind, run_ai_account, run_grid_account,
 };
 use runtime::broker_setup::{AccountBroker, init_broker};
 use runtime::strategy_setup::create_strategy;
-use trader_bot::execution::PositionTracker;
 
 /// Research report storage per plan 08 stage 0: `[perplexica].research_dir`
 /// wins, otherwise the directory of the first account's `memory_path`.
 fn build_research_store(
     config: &TradingConfig,
-) -> Option<trader_bot::agent::research_report::ResearchStore> {
+) -> Option<mb_research::research_report::ResearchStore> {
+    use mb_research::research_report::ResearchStore;
     use std::time::Duration;
-    use trader_bot::agent::research_report::ResearchStore;
 
     let cfg = config.perplexica.as_ref()?;
     let dir: String = match &cfg.research_dir {
@@ -226,7 +226,7 @@ async fn main() -> Result<()> {
     // ── 3a2. Finam MCP data tool (analysis-only) ──────────────────────
     // Candles/quotes for accounts without a Tinkoff SDK. Read-only: Finam
     // provides no account management over MCP (2026-12-11).
-    let finam_data: Option<Arc<trader_bot::broker::finam_mcp::FinamMcpData>> = {
+    let finam_data: Option<Arc<mb_broker::finam_mcp::FinamMcpData>> = {
         let finam_cred = config
             .credential
             .additional_keys
@@ -239,24 +239,22 @@ async fn main() -> Result<()> {
             .and_then(|a| a.account_id.clone());
         match (finam_cred, finam_account) {
             (Some(cred), Some(account_id)) => {
-                match trader_bot::mcp::client::McpClient::connect(
-                    trader_bot::mcp::client::McpTransport::StdioChild {
-                        command: "uvx".into(),
-                        args: vec!["finam-mcp-server@0.2.0".into()],
-                        env: [
-                            ("FINAM_API_KEY".to_string(), cred.api_key.clone()),
-                            ("FINAM_ACCOUNT_ID".to_string(), account_id),
-                        ]
-                        .into(),
-                    },
-                )
+                match mb_mcp::client::McpClient::connect(mb_mcp::client::McpTransport::StdioChild {
+                    command: "uvx".into(),
+                    args: vec!["finam-mcp-server@0.2.0".into()],
+                    env: [
+                        ("FINAM_API_KEY".to_string(), cred.api_key.clone()),
+                        ("FINAM_ACCOUNT_ID".to_string(), account_id),
+                    ]
+                    .into(),
+                })
                 .await
                 {
                     Ok(client) => {
                         log::info!("Finam MCP data tool: connected (analysis-only)");
-                        Some(Arc::new(trader_bot::broker::finam_mcp::FinamMcpData::new(
-                            Arc::new(client),
-                        )))
+                        Some(Arc::new(mb_broker::finam_mcp::FinamMcpData::new(Arc::new(
+                            client,
+                        ))))
                     }
                     Err(e) => {
                         log::warn!("Finam MCP data tool unavailable ({e})");
@@ -271,7 +269,7 @@ async fn main() -> Result<()> {
     // ── 3a3. T-Invest MCP data tool (analysis-only) ───────────────────
     // Candles/quotes for accounts without a Tinkoff SDK (mock/finam
     // accounts). Read-only: trading goes through the gRPC SDK broker.
-    let tinvest_data: Option<Arc<trader_bot::broker::t_invest_mcp::TInvestMcpData>> = {
+    let tinvest_data: Option<Arc<mb_broker::t_invest_mcp::TInvestMcpData>> = {
         let has_data_consumer = config
             .accounts
             .iter()
@@ -279,23 +277,21 @@ async fn main() -> Result<()> {
         let token = &config.credential.token;
         if has_data_consumer && !token.is_empty() && !token.contains("YOU") {
             let endpoint = if matches!(config.mode, config::WorkingMode::Sandbox) {
-                trader_bot::broker::t_invest_mcp::SANDBOX_URL
+                mb_broker::t_invest_mcp::SANDBOX_URL
             } else {
-                trader_bot::broker::t_invest_mcp::PROD_URL
+                mb_broker::t_invest_mcp::PROD_URL
             };
-            match trader_bot::mcp::client::McpClient::connect(
-                trader_bot::mcp::client::McpTransport::Http {
-                    endpoint: endpoint.to_string(),
-                    auth_header: token.clone(),
-                },
-            )
+            match mb_mcp::client::McpClient::connect(mb_mcp::client::McpTransport::Http {
+                endpoint: endpoint.to_string(),
+                auth_header: token.clone(),
+            })
             .await
             {
                 Ok(client) => {
                     log::info!("T-Invest MCP data tool: connected (analysis-only)");
-                    Some(Arc::new(
-                        trader_bot::broker::t_invest_mcp::TInvestMcpData::new(Arc::new(client)),
-                    ))
+                    Some(Arc::new(mb_broker::t_invest_mcp::TInvestMcpData::new(
+                        Arc::new(client),
+                    )))
                 }
                 Err(e) => {
                     log::warn!("T-Invest MCP data tool unavailable ({e})");
@@ -308,14 +304,14 @@ async fn main() -> Result<()> {
     };
 
     // ── 3b. Research graph (plan 08, off by default) ──────────────────
-    let graph_researcher: Option<Arc<trader_bot::agent::research_graph::ResearchGraphRunner>> =
+    let graph_researcher: Option<Arc<mb_research::research_graph::ResearchGraphRunner>> =
         match config.research.as_ref().filter(|r| r.enabled) {
             Some(cfg) => {
                 let perplexica_cfg = config
                     .perplexica
                     .as_ref()
                     .ok_or_else(|| anyhow!("[research].enabled requires a [perplexica] section"))?;
-                match trader_bot::agent::research_graph::ResearchGraphRunner::from_config(
+                match mb_research::research_graph::ResearchGraphRunner::from_config(
                     cfg,
                     perplexica_cfg,
                     ollama.clone(),
@@ -378,13 +374,13 @@ async fn main() -> Result<()> {
                 )
             })?;
         let p = &account.strategy.parameters;
-        let interval = trader_bot::core::CandleInterval::parse(&p.interval_size)
-            .unwrap_or(trader_bot::core::CandleInterval::Min5);
+        let interval = mb_core::CandleInterval::parse(&p.interval_size)
+            .unwrap_or(mb_core::CandleInterval::Min5);
         let bars = ab
             .broker
             .candles(&instrument.ticker, interval, p.days_back_to_consider.max(1))
             .await?;
-        trader_bot::backtest::write_csv(std::path::Path::new(&out), &bars)?;
+        mb_backtest::write_csv(std::path::Path::new(&out), &bars)?;
         println!(
             "{} {} candles of {} ({}) -> {}",
             bars.len(),
@@ -400,7 +396,7 @@ async fn main() -> Result<()> {
     // One agent per account, shared by the registry strategy and the account loop:
     // two agents with the same memory_path meant two writers of one JSON.
     // `agents[i]` belongs to `account_brokers[i]`.
-    let mut strategy_registry = trader_bot::strategy::StrategyRegistry::new();
+    let mut strategy_registry = mb_strategy::StrategyRegistry::new();
     let mut agents: Vec<Option<Arc<TradingAgent>>> = Vec::with_capacity(account_brokers.len());
     for (account, _) in &account_brokers {
         let memory_path = account
@@ -440,13 +436,13 @@ async fn main() -> Result<()> {
     if let Some(dash) = &config.dashboard
         && dash.enabled
     {
-        let brokers: Vec<Arc<dyn trader_bot::core::Broker>> = account_brokers
+        let brokers: Vec<Arc<dyn mb_core::Broker>> = account_brokers
             .iter()
             .map(|(_, ab)| ab.broker.clone())
             .collect();
         // Decision histories for `/api/decisions`: the same Arc memories the
         // agents keep writing through after they move into the account loop.
-        let decisions: Vec<Arc<std::sync::RwLock<trader_bot::agent::DecisionMemory>>> =
+        let decisions: Vec<Arc<std::sync::RwLock<mb_decision::agent::DecisionMemory>>> =
             agents.iter().flatten().map(|a| a.memory.clone()).collect();
         let state = Arc::new(api::AppState {
             brokers,

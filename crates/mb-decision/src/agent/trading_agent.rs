@@ -7,8 +7,8 @@ use mb_analysis::{
     CompanyRating, FundamentalAnalysis, MarketRegime, NewsSentiment, Recommendation, Sentiment,
     TechnicalAnalysis, Trend,
 };
-use mb_core::OrderType;
 use mb_core::risk::RiskManagementConfig;
+use mb_core::{Candle, OrderType};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -97,7 +97,7 @@ pub struct DecisionContext {
     /// Current account drawdown in percent against the daily baseline, when
     /// known; feeds the risk agent's drawdown check.
     pub drawdown_pct: Option<f64>,
-    pub candles: Vec<mb_broker::client::order_book::OrderBookLevel>,
+    pub candles: Vec<Candle>,
     /// Merged Perplexica research (company info, news, analyst ratings) as a
     /// typed report (plan 08); the prompt renders `report.prompt_text()`.
     pub market_research: Option<mb_research::research_report::ResearchReport>,

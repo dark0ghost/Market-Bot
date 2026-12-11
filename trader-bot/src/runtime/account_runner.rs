@@ -9,20 +9,19 @@ use tokio::task::JoinHandle;
 use t_invest_sdk::api::HistoricCandle;
 
 use llm_pipeline::OllamaProvider;
-use trader_bot::agent::multi_agent::SupervisorAgent;
-use trader_bot::agent::{self, Action, DecisionContext, ResearchAgent, TradingAgent};
-use trader_bot::analysis::{
+use mb_analysis::{
     FundamentalDataService, NewsAnalyzer, NewsItem, NewsSentiment, NewsSentimentAnalyzer,
     RegimeDetector, TechnicalAnalyzer,
 };
-use trader_bot::client::order_book::OrderBookLevel;
-use trader_bot::client::{self, MarketDataService};
-use trader_bot::config::{self, AccountConfig, DecisionMode, StrategyType};
-use trader_bot::core::OrderStatus;
-use trader_bot::execution::PositionTracker;
-use trader_bot::execution::risk_gate::{self, daily_pnl, msk_today};
-use trader_bot::ml_inference::nlp::FinBertInference;
-use trader_bot::strategy::{GridBot, GridBotConfig, TradingCalendar};
+use mb_broker::client::{self, MarketDataService};
+use mb_config::{AccountConfig, DecisionMode, StrategyType};
+use mb_core::OrderStatus;
+use mb_decision::agent::multi_agent::SupervisorAgent;
+use mb_decision::agent::{self, Action, DecisionContext, ResearchAgent, TradingAgent};
+use mb_execution::PositionTracker;
+use mb_execution::risk_gate::{self, daily_pnl, msk_today};
+use mb_ml::nlp::FinBertInference;
+use mb_strategy::{GridBot, GridBotConfig, TradingCalendar};
 
 use crate::runtime::broker_setup::AccountBroker;
 use crate::runtime::decision_map::{signal_to_decision, supervisor_decision_to_trading};
@@ -40,13 +39,13 @@ pub struct AiServices<'a> {
     /// Perplexica research, absent when use_perplexica is off
     pub research: Option<&'a ResearchAgent>,
     /// Multi-step research graph (plan 08); preferred over `research` when set
-    pub graph_researcher: Option<&'a trader_bot::agent::research_graph::ResearchGraphRunner>,
+    pub graph_researcher: Option<&'a mb_research::research_graph::ResearchGraphRunner>,
     /// Finam MCP data client (analysis-only: candles/quotes for accounts
     /// without a Tinkoff SDK), wired when Finam credentials exist
-    pub finam_data: Option<&'a trader_bot::broker::finam_mcp::FinamMcpData>,
+    pub finam_data: Option<&'a mb_broker::finam_mcp::FinamMcpData>,
     /// T-Invest MCP data client (analysis-only: candles/quotes for accounts
     /// without a Tinkoff SDK), wired when a T-Invest token exists
-    pub tinvest_data: Option<&'a trader_bot::broker::t_invest_mcp::TInvestMcpData>,
+    pub tinvest_data: Option<&'a mb_broker::t_invest_mcp::TInvestMcpData>,
     /// ONNX session, present only when FinBERT initialized
     pub finbert: Option<Arc<FinBertInference>>,
     /// A real `llm_config` exists (spec: without it the bot trades
@@ -114,7 +113,7 @@ pub struct AccountRuntime {
     /// Rule-based strategy that produces signals for non-AI accounts
     /// (momentum / mean_reversion / interval / multi). `None` for the AI account,
     /// which goes through the agent or the supervisor instead.
-    pub strategy: Option<Box<dyn trader_bot::core::Strategy>>,
+    pub strategy: Option<Box<dyn mb_core::Strategy>>,
     /// Supervisor ensemble for `decision_mode = supervisor`. Lives here, not in the
     /// decision branch: rebuilt per instrument it threw away the calibration it had
     /// just accumulated, so provider accuracy stayed at its default forever.
@@ -145,7 +144,7 @@ pub async fn run_ai_account(
     rt: &mut AccountRuntime,
     svc: &AiServices<'_>,
     regimes: &mut std::collections::HashMap<String, RegimeDetector>,
-    feed: Option<&trader_bot::api::feed::AnalysisFeed>,
+    feed: Option<&mb_api::feed::AnalysisFeed>,
 ) -> Result<()> {
     let aid = account.account_id.as_deref().unwrap_or("");
     let starting_balance = ab.broker.balance().await.unwrap_or(0.0);
@@ -402,7 +401,7 @@ pub async fn run_ai_account(
         // Snapshot without the decision (tech/news/fund move into the context
         // below); the decision is attached and the snippet published right
         // after the decision is made.
-        let mut snapshot = trader_bot::api::feed::build_snapshot(
+        let mut snapshot = mb_api::feed::build_snapshot(
             &instrument.ticker,
             current_price,
             regime,
@@ -425,7 +424,7 @@ pub async fn run_ai_account(
             max_position_pct: instrument.max_position_pct,
             market_regime: regime,
             drawdown_pct,
-            candles: candles_to_levels(&candles),
+            candles: candles_to_core(&candles, &instrument.ticker),
             market_research,
         };
 
@@ -498,7 +497,7 @@ pub async fn run_ai_account(
         // Publish the tick's analysis + decision for the dashboard. Best
         // effort: a contended feed lock drops the snippet (the next tick
         // republishes) and never breaks the trading loop.
-        snapshot.decision = Some(trader_bot::api::feed::DecisionSummary::of(&decision));
+        snapshot.decision = Some(mb_api::feed::DecisionSummary::of(&decision));
         if let Some(feed) = feed {
             feed.publish(snapshot);
         }
@@ -670,9 +669,9 @@ fn llm_config_enabled(account: &AccountConfig, svc: &AiServices<'_>) -> bool {
 async fn get_candles_for_analysis(
     account: &AccountConfig,
     ab: &AccountBroker,
-    instrument: &config::InstrumentConfig,
-    tinvest_data: Option<&trader_bot::broker::t_invest_mcp::TInvestMcpData>,
-    finam_data: Option<&trader_bot::broker::finam_mcp::FinamMcpData>,
+    instrument: &mb_config::InstrumentConfig,
+    tinvest_data: Option<&mb_broker::t_invest_mcp::TInvestMcpData>,
+    finam_data: Option<&mb_broker::finam_mcp::FinamMcpData>,
 ) -> Vec<HistoricCandle> {
     if let Some(ref sdk) = ab.sdk {
         let days = account.strategy.parameters.days_back_to_consider;
@@ -693,9 +692,8 @@ async fn get_candles_for_analysis(
         // Analysis-only T-Invest MCP tool: same instruments the gRPC SDK
         // would serve, without an SDK connection.
         let days = account.strategy.parameters.days_back_to_consider;
-        let interval =
-            trader_bot::core::CandleInterval::parse(&account.strategy.parameters.interval_size)
-                .unwrap_or(trader_bot::core::CandleInterval::Min5);
+        let interval = mb_core::CandleInterval::parse(&account.strategy.parameters.interval_size)
+            .unwrap_or(mb_core::CandleInterval::Min5);
         match data.candles(&instrument.ticker, interval, days).await {
             Ok(candles) => {
                 log::info!(
@@ -714,9 +712,8 @@ async fn get_candles_for_analysis(
         // Analysis-only Finam MCP tool: candles without a Tinkoff SDK. The
         // figi field carries the Finam `TICKER@MIC` form for Finam accounts.
         let days = account.strategy.parameters.days_back_to_consider;
-        let interval =
-            trader_bot::core::CandleInterval::parse(&account.strategy.parameters.interval_size)
-                .unwrap_or(trader_bot::core::CandleInterval::Min5);
+        let interval = mb_core::CandleInterval::parse(&account.strategy.parameters.interval_size)
+            .unwrap_or(mb_core::CandleInterval::Min5);
         match data.candles(&instrument.figi, interval, days).await {
             Ok(candles) => {
                 log::info!(
@@ -741,7 +738,7 @@ async fn get_candles_for_analysis(
 }
 
 async fn get_news_for_instrument(
-    instrument: &config::InstrumentConfig,
+    instrument: &mb_config::InstrumentConfig,
     analyzer: &NewsAnalyzer,
     news_sentiment: &dyn NewsSentimentAnalyzer,
 ) -> Option<NewsSentiment> {
@@ -786,22 +783,36 @@ async fn get_news_for_instrument(
     }
 }
 
-/// Close prices as order-book levels — the shape the prediction ensemble reads.
-fn candles_to_levels(candles: &[HistoricCandle]) -> Vec<OrderBookLevel> {
+/// SDK candles → core candles — the shape the prediction ensemble reads.
+fn candles_to_core(candles: &[HistoricCandle], ticker: &str) -> Vec<mb_core::Candle> {
+    use mb_broker::client::market_data::extract_price;
     candles
         .iter()
         .filter_map(|c| {
-            let price = client::market_data::extract_price(&c.close).ok()?;
-            (price > 0.0).then_some(OrderBookLevel {
-                price,
-                quantity: c.volume,
+            let close = extract_price(&c.close).ok()?;
+            if close <= 0.0 {
+                return None;
+            }
+            let time = c
+                .time
+                .as_ref()
+                .and_then(|ts| chrono::DateTime::from_timestamp(ts.seconds, ts.nanos as u32))
+                .unwrap_or_else(chrono::Utc::now);
+            Some(mb_core::Candle {
+                open: extract_price(&c.open).unwrap_or(close),
+                high: extract_price(&c.high).unwrap_or(close),
+                low: extract_price(&c.low).unwrap_or(close),
+                close,
+                volume: c.volume as f64,
+                time,
+                ticker: ticker.to_string(),
             })
         })
         .collect()
 }
 
 /// core Candle → SDK HistoricCandle for the analysis pipeline.
-fn to_historic(c: &trader_bot::core::Candle) -> HistoricCandle {
+fn to_historic(c: &mb_core::Candle) -> HistoricCandle {
     fn quotation(v: f64) -> t_invest_sdk::api::Quotation {
         let units = v.trunc() as i64;
         let nano = ((v - units as f64) * 1e9).round() as i32;
