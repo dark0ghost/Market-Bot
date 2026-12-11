@@ -12,3 +12,6 @@ serde = { workspace = true }
 chrono = { version = "0.4.38", features = ["serde"] }
 anyhow = { workspace = true }
 async-trait = "0.1"
+
+[dev-dependencies]
+serde_json = { workspace = true }

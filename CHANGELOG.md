@@ -15,6 +15,35 @@
 - Из зависимостей `trader-bot` убран `ollama-rs` (переехал в `llm-pipeline`,
   фичи `stream`/`macros`/`tool-implementations` не использовались).
 
+#### `trader-bot` разложен на workspace-крейты
+- `crates/mb-core` — доменные типы, trait `Broker`, `RiskManagementConfig`
+  (leaf, без зависимостей от бота).
+- `crates/mb-ml` — FinBERT ONNX (сессия + горячая перезагрузка).
+- `crates/mb-mcp` — MCP-транспорт и Perplexica (`PerplexicaConfig`).
+- `crates/mb-analysis` — теханализ, новости/LLM-сентимент, фундаментал, режим.
+- `crates/mb-broker` — брокеры T-Invest/Finam/MCP-data/mock и SDK-клиенты
+  (`client`: market data, order book, portfolio).
+- `crates/mb-research` — `ResearchAgent`, граф плана 08, `ResearchReport`,
+  файловый и Redis-сторы, `ResearchGraphConfig`.
+- `crates/mb-decision` — `TradingAgent`, supervisor (analyst+risk),
+  калибровка, память решений, ансамбль предсказателей.
+- `crates/mb-execution` — `PositionManager`/`PositionTracker`, pre-trade
+  risk gate, TWAP/VWAP, контракт `ExecutionProvider`.
+- Граф зависимостей ациклический: `mb-core` → `mb-ml`/`mb-mcp`/`llm-pipeline`
+  → `mb-analysis` → `mb-broker`/`mb-research` → `mb-decision` → `mb-execution`
+  → `trader-bot`. В `trader-bot` остались `main`, runtime, стратегии, API и
+  конфиг; старые модули (`agent`, `broker`, `provider`, `execution`, `client`)
+  — тонкие ре-экспорты, поэтому прежние пути `trader_bot::…` работают.
+- `langgraph`/`redis` переехали из `trader-bot` в `mb-research`.
+
+#### План 08: чекпоинты без SQLite (безопасность зависимостей)
+- `langgraph` 0.2.5 с feature `sqlite` притягивает `sqlx` 0.8 →
+  bundled `libsqlite3-sys` 0.30 (RUSTSEC-2026-0459) и `rsa` 0.9
+  (RUSTSEC-2023-0071), исправленных версий у `sqlx` 0.8 нет. Feature отключён,
+  граф использует `InMemorySaver`; `[research].checkpoint_db` зарезервирован
+  до перехода `langgraph` на `sqlx` 0.9+. `cargo audit` снова 0 уязвимостей
+  (407 зависимостей вместо 472).
+
 #### Аналитические data-инструменты вместо MCP-трейдинга
 - Finam: владелец подтвердил — управление счётом через MCP недоступно.
   Order-placement код удалён, `FinamMcpBroker` → `FinamMcpData`

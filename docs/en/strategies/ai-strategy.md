@@ -74,5 +74,5 @@ All decisions are recorded to `DecisionMemory` (RAM + optional JSON persistence)
 ## Refs
 
 - `trader-bot/src/strategy/ai.rs` - Strategy implementation
-- `trader-bot/src/agent/trading_agent.rs` - TradingAgent (decision logic)
-- `trader-bot/src/agent/memory.rs` - DecisionMemory
+- `crates/mb-decision/src/agent/trading_agent.rs` - TradingAgent (decision logic)
+- `crates/mb-decision/src/agent/memory.rs` - DecisionMemory

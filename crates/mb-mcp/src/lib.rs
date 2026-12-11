@@ -6,3 +6,5 @@
 pub mod client;
 pub mod perplexica;
 pub mod perplexica_mcp;
+
+pub use perplexica::{ModelConfig, PerplexicaConfig, PerplexicaProvider, PerplexicaSearcher};

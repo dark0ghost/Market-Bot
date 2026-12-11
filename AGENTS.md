@@ -47,15 +47,26 @@ Data flow: `Candles + OrderBook -> indicators + FinBERT news sentiment -> Decisi
 
 ```
 ai-trade-bot/
-├── trader-bot/                  # Rust - trading core
+├── crates/                      # Workspace libraries (acyclic dependency graph)
+│   ├── mb-core/                 # Domain types, Broker trait, risk limits (leaf)
+│   ├── llm-pipeline/            # Ollama transport + reply parsing
+│   ├── mb-ml/                   # ONNX FinBERT inference with hot-reload
+│   ├── mb-mcp/                  # MCP transport + Perplexica (analysis-only)
+│   ├── mb-analysis/             # Technical, news/LLM sentiment, fundamentals, regime
+│   ├── mb-broker/               # T-Invest, Finam, MCP data feeds, mock, SDK clients
+│   ├── mb-research/             # ResearchAgent, LangGraph graph, reports, Redis store
+│   ├── mb-decision/             # TradingAgent, supervisor, calibration, ensemble
+│   └── mb-execution/            # Position manager/tracker, risk gate, TWAP/VWAP
+├── trader-bot/                  # Rust - bot binary and runtime wiring
 │   ├── src/
 │   │   ├── main.rs              # Entry point, wires everything
-│   │   ├── core/                # Broker-agnostic types & traits
-│   │   ├── agent/               # TradingAgent, SupervisorAgent, AnalystAgent, RiskAgent
-│   │   ├── broker/              # Tinkoff, Mock, Finam implementations
-│   │   ├── ml_inference/        # ONNX (FinBERT NLP) with hot-reload
+│   │   ├── agent/               # Re-export shim -> mb-decision + mb-research
+│   │   ├── broker/              # Re-export shim -> mb-broker
+│   │   ├── provider/            # Re-export shim -> mb-decision / mb-execution
+│   │   ├── execution/           # Re-export shim -> mb-execution
+│   │   ├── client/              # Re-export shim -> mb-broker::client
 │   │   ├── strategy/            # Grid, Interval, Momentum, etc.
-│   │   ├── execution/           # Order management
+│   │   ├── runtime/             # Account runner, broker setup, order sizing
 │   │   ├── config/              # Config loading
 │   │   └── api/                 # Axum dashboard
 │   └── config/account.json
@@ -167,7 +178,7 @@ cargo build --release -p trader-bot
 
 | Task | Command / Location |
 |------|--------------------|
-| Add a broker | Implement `Broker` trait in `trader-bot/src/broker/`, register in mod.rs |
+| Add a broker | Implement `Broker` trait in `crates/mb-broker/src/`, register in `lib.rs` and `mod.rs` |
 | Add a strategy | Implement `Strategy` trait, register in `trader-bot/src/strategy/registry.rs` |
 | Update ONNX model | Replace `models/finbert/model.onnx` (auto hot-reload) |
 | Add dashboard route | Add handler in `trader-bot/src/api/routes/` |
@@ -199,7 +210,7 @@ claude plugin install finam@finam-skill --scope user
 Main decision-making agent. Collects signals from AnalystAgent, validates through SupervisorAgent, and executes through the Execution layer.
 
 ```rust
-// trader-bot/src/agent/trading_agent.rs
+// crates/mb-decision/src/agent/trading_agent.rs
 pub struct TradingAgent {
     llm: OllamaProvider,
     memory: DecisionMemory,
@@ -317,7 +328,7 @@ flowchart LR
 ### FinBERT Inference
 
 ```rust
-// trader-bot/src/ml_inference/nlp.rs
+// crates/mb-ml/src/nlp.rs
 let nlp = FinBertInference::new("models/finbert")?;
 let result: NlpResult = nlp.predict("company reported 30% revenue growth")?;
 // { label: "positive", confidence: 0.97, scores: [-2.3, 0.1, 4.2] }
@@ -435,7 +446,7 @@ The pipeline script (`training/pipeline.sh`) runs:
 | **State** | `Arc<RwLock<...>>` for shared mutable state |
 | **ML inference** | `spawn_blocking` for ONNX (do not block tokio runtime) |
 | **Edition** | Rust edition 2024 |
-| **Broker trait** | `crate::core::traits::Broker` |
+| **Broker trait** | `mb_core::traits::Broker` |
 | **Config** | `trader-bot/config/account.json` loaded via serde JSON |
 
 ## Plugin Manifests

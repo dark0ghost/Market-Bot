@@ -1,0 +1,23 @@
+[package]
+name = "mb-execution"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+description = "Order execution: position manager/tracker, pre-trade risk gate, TWAP/VWAP execution algorithms"
+license.workspace = true
+publish = false
+
+[dependencies]
+mb-core = { workspace = true }
+mb-decision = { workspace = true }
+mb-broker = { workspace = true }
+t-invest-sdk = "0.18.0"
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+chrono = { version = "0.4.38", features = ["serde"] }
+tokio = { workspace = true }
+log = "0.4.22"
+
+[lib]
+name = "mb_execution"
+path = "src/lib.rs"

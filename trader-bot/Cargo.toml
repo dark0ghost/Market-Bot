@@ -41,21 +41,17 @@ axum = "0.7"
 # Transport + reply parsing live in the dedicated crate (plan: выделить llm pipeline).
 llm-pipeline = { workspace = true }
 ta = "0.5.0"
-rust_decimal = "1.42"
 mb-core = { workspace = true }
 mb-ml = { workspace = true }
 mb-mcp = { workspace = true }
 mb-analysis = { workspace = true }
+mb-broker = { workspace = true }
+mb-research = { workspace = true }
+mb-decision = { workspace = true }
+mb-execution = { workspace = true }
 
 # ─── New dependencies for refactored architecture ─────────────────────
 async-trait = "0.1"
-uuid = { version = "1", features = ["v4"] }
-
-# ─── Research graph (plan 08, stage 1) ────────────────────────────────
-# Rust implementation of LangGraph: StateGraph + SQLite checkpoints for the
-# multi-step research pipeline (search → assess → refine → synthesize).
-langgraph = { version = "0.2.5", features = ["sqlite"] }
-redis = { version = "0.32", default-features = false, features = ["tokio-comp", "connection-manager"] }
 
 [dev-dependencies]
 # `start_paused` lets the TWAP/VWAP tests skip their sleeps instead of waiting.

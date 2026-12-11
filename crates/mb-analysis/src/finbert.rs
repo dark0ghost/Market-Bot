@@ -1,8 +1,8 @@
 use super::news::Sentiment;
 use super::news_llm::{BatchSentimentResult, NewsItem, NewsSentimentAnalyzer};
-use mb_ml::nlp::{FinBertInference, NlpResult};
 use anyhow::Result;
 use async_trait::async_trait;
+use mb_ml::nlp::{FinBertInference, NlpResult};
 use std::sync::Arc;
 
 pub struct FinBertSentimentService {

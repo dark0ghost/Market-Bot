@@ -1,5 +1,5 @@
-pub mod execution;
-pub mod prediction;
-pub mod signal_aggregator;
+//! Prediction ensemble (`mb-decision`) and the execution-provider contract
+//! (`mb-execution`), re-exported for compatibility.
 
-pub use execution::*;
+pub use mb_decision::provider::*;
+pub use mb_execution::ExecutionProvider;

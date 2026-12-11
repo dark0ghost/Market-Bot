@@ -4,7 +4,8 @@ pub mod agent;
 /// Analysis pipeline — `mb-analysis` crate.
 pub use mb_analysis as analysis;
 pub mod backtest;
-pub mod client;
+/// T-Invest SDK client services — `mb-broker` crate.
+pub use mb_broker::client;
 pub mod config;
 pub mod error;
 pub mod execution;
@@ -26,7 +27,6 @@ pub mod broker;
 
 /// Web dashboard API
 pub mod api;
-
 
 /// Polymorphic logging infrastructure
 pub mod logging;

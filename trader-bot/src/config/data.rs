@@ -25,43 +25,8 @@ pub struct TradingConfig {
     pub research: Option<ResearchGraphConfig>,
 }
 
-/// Perplexica search settings
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct PerplexicaConfig {
-    #[serde(default = "default_perplexica_url")]
-    pub url: String,
-    pub chat_model: crate::mcp::perplexica::ModelConfig,
-    pub embedding_model: crate::mcp::perplexica::ModelConfig,
-    /// How long a research result stays fresh, in minutes
-    #[serde(default = "default_perplexica_ttl_minutes")]
-    pub ttl_minutes: u64,
-    /// Reach Perplexica through its MCP stdio server instead of REST.
-    ///
-    /// Off by default: REST works and the MCP path adds a child process. Turn
-    /// it on when an external MCP agent has to reach Perplexica too.
-    #[serde(default)]
-    pub use_mcp: bool,
-    /// Directory for `ResearchReport` JSON files (plan 08). Default: the
-    /// `memory_path` directory of the first account that has one; `None`
-    /// keeps reports in memory only.
-    #[serde(default)]
-    pub research_dir: Option<String>,
-    /// Beyond this age a stored report counts as absent (minutes).
-    #[serde(default = "default_report_max_age_minutes")]
-    pub report_max_age_minutes: u64,
-}
-
-fn default_report_max_age_minutes() -> u64 {
-    24 * 60
-}
-
-fn default_perplexica_url() -> String {
-    "http://localhost:3000".to_string()
-}
-
-const fn default_perplexica_ttl_minutes() -> u64 {
-    15
-}
+/// Perplexica search settings (defined in `mb-mcp`, re-exported for config files).
+pub use mb_mcp::perplexica::PerplexicaConfig;
 
 /// API credentials
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -235,67 +200,9 @@ pub struct StrategyParameters {
     pub interval_config: Option<crate::strategy::interval::IntervalConfig>,
 }
 
-/// Multi-step research graph (plan 08 stage 1). Off by default: when enabled,
-/// research runs as an in-process LangGraph StateGraph with SQLite checkpoints
-/// and reports land in Redis.
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct ResearchGraphConfig {
-    #[serde(default)]
-    pub enabled: bool,
-    /// Redis connection for reports; auth inline (`redis://:password@host:6379/1`).
-    #[serde(default = "default_research_redis_url")]
-    pub redis_url: String,
-    /// Extra search rounds after the initial pass.
-    #[serde(default = "default_research_max_refinements")]
-    pub max_refinements: u32,
-    /// Approximate token ceiling for one graph run.
-    #[serde(default = "default_research_token_budget")]
-    pub token_budget: i64,
-    /// Daily token ceiling per ticker (plan 08 question 3 — proposed default;
-    /// over-budget tickers decide without research for the rest of the day).
-    #[serde(default = "default_research_tokens_per_day")]
-    pub tokens_per_day: i64,
-    /// Graph recursion limit (plan+search+assess steps per cycle).
-    #[serde(default = "default_research_max_steps")]
-    pub max_steps: u64,
-    /// SQLite file for graph checkpoints (an interrupted run survives restart).
-    #[serde(default = "default_research_checkpoint_db")]
-    pub checkpoint_db: String,
-}
-
-fn default_research_redis_url() -> String {
-    "redis://127.0.0.1:6379/1".to_string()
-}
-fn default_research_max_refinements() -> u32 {
-    2
-}
-fn default_research_token_budget() -> i64 {
-    24_000
-}
-fn default_research_tokens_per_day() -> i64 {
-    60_000
-}
-fn default_research_max_steps() -> u64 {
-    24
-}
-
-impl Default for ResearchGraphConfig {
-    fn default() -> Self {
-        ResearchGraphConfig {
-            enabled: false,
-            redis_url: default_research_redis_url(),
-            max_refinements: default_research_max_refinements(),
-            token_budget: default_research_token_budget(),
-            tokens_per_day: default_research_tokens_per_day(),
-            max_steps: default_research_max_steps(),
-            checkpoint_db: default_research_checkpoint_db(),
-        }
-    }
-}
-
-fn default_research_checkpoint_db() -> String {
-    "data/research_checkpoints.db".to_string()
-}
+/// Multi-step research graph settings (defined in `mb-research`, re-exported
+/// for config files).
+pub use mb_research::ResearchGraphConfig;
 
 /// Grid strategy configuration
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -312,23 +219,8 @@ const fn default_grid_ratio() -> f64 {
     0.5
 }
 
-/// Risk management
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct RiskManagementConfig {
-    pub max_loss_pct: f64,
-    pub take_profit_pct: f64,
-    pub stop_loss_pct: f64,
-    pub max_open_positions: u32,
-    pub min_balance_reserve: f64,
-}
-
-impl RiskManagementConfig {
-    /// `(stop_loss, take_profit)` as fractions of the price (3.0% → 0.03): the
-    /// config holds percents, price math needs fractions.
-    pub fn sl_tp_fractions(&self) -> (f64, f64) {
-        (self.stop_loss_pct / 100.0, self.take_profit_pct / 100.0)
-    }
-}
+/// Risk-management limits (defined in `mb-core`, re-exported for config files).
+pub use mb_core::risk::RiskManagementConfig;
 
 /// Working mode
 #[derive(Debug, Clone, Deserialize, Serialize)]

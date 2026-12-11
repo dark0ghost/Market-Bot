@@ -7,6 +7,10 @@ members = [
     "crates/mb-ml",
     "crates/mb-mcp",
     "crates/mb-analysis",
+    "crates/mb-broker",
+    "crates/mb-research",
+    "crates/mb-decision",
+    "crates/mb-execution",
 ]
 
 [workspace.package]
@@ -32,6 +36,10 @@ mb-core = { path = "crates/mb-core" }
 mb-ml = { path = "crates/mb-ml" }
 mb-mcp = { path = "crates/mb-mcp" }
 mb-analysis = { path = "crates/mb-analysis" }
+mb-broker = { path = "crates/mb-broker" }
+mb-research = { path = "crates/mb-research" }
+mb-decision = { path = "crates/mb-decision" }
+mb-execution = { path = "crates/mb-execution" }
 
 # ─── docs.rs metadata ────────────────────────────────────────────────
 [workspace.metadata.docs.rs]

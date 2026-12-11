@@ -1,9 +1,3 @@
-pub mod algorithms;
-pub mod position_manager;
-pub mod position_tracker;
-pub mod risk_gate;
+//! Order execution — `mb-execution` crate (re-exported for compatibility).
 
-pub use algorithms::{TwapExecutor, VwapExecutor};
-pub use position_manager::{OrderResult, PositionManager, TradingExecutor};
-pub use position_tracker::{ExitReason, PositionTracker};
-pub use risk_gate::{PreTradeCheck, PreTradeInput, evaluate_pre_trade};
+pub use mb_execution::*;

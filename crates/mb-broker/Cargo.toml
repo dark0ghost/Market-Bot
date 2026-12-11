@@ -1,0 +1,27 @@
+[package]
+name = "mb-broker"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+description = "Broker implementations (T-Invest, Finam, MCP data feeds, mock) and the T-Invest SDK client services"
+license.workspace = true
+publish = false
+
+[dependencies]
+mb-core = { workspace = true }
+mb-mcp = { workspace = true }
+t-invest-sdk = "0.18.0"
+reqwest = { workspace = true, features = ["json"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+async-trait = "0.1"
+chrono = { version = "0.4.38", features = ["serde"] }
+tokio = { workspace = true }
+log = "0.4.22"
+uuid = { version = "1", features = ["v4"] }
+prost-types = "0.14.3"
+
+[lib]
+name = "mb_broker"
+path = "src/lib.rs"

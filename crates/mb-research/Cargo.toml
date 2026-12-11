@@ -1,0 +1,30 @@
+[package]
+name = "mb-research"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+description = "Multi-step research pipeline: Perplexica research agent, LangGraph state graph, ResearchReport schema and Redis report store"
+license.workspace = true
+publish = false
+
+[dependencies]
+mb-core = { workspace = true }
+mb-mcp = { workspace = true }
+llm-pipeline = { workspace = true }
+# SQLite checkpoints are intentionally not enabled: `langgraph` 0.2.5 pins
+# `sqlx` 0.8 → bundled `libsqlite3-sys` 0.30 (RUSTSEC-2026-0459) and `rsa` 0.9
+# (RUSTSEC-2023-0071) with no fixed upstream release. The graph runs with
+# in-memory checkpoints until langgraph moves to sqlx 0.9+.
+langgraph = "0.2.5"
+redis = { version = "0.32", default-features = false, features = ["tokio-comp", "connection-manager"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+async-trait = "0.1"
+chrono = { version = "0.4.38", features = ["serde"] }
+tokio = { workspace = true }
+log = "0.4.22"
+
+[lib]
+name = "mb_research"
+path = "src/lib.rs"
