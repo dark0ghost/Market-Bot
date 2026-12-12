@@ -71,6 +71,16 @@
   закрыты), примеры в `docs/{ru,en}/user-guide/broker-setup.md` используют
   `mb_broker::MockBroker`.
 
+#### Инфраструктура запуска (пункт 3)
+- **Graceful shutdown по SIGTERM**: вотчер остановки слушает Ctrl+C и SIGTERM
+  (`docker stop` / `systemctl stop`), флаг раздаётся циклу аккаунтов и GridBot'ам
+  через `watch`; grid-боты успевают снять выставленные ордера.
+- **Standalone `/api/health`**: `[dashboard].health_port` поднимает отдельный
+  liveness-сервер (`/api/health` и `/health`) даже при `dashboard.enabled = false` —
+  для k8s-проб и compose-healthcheck без раскрытия балансов и pause/resume.
+- **`Dockerfile` + сервис `bot` в `docker-compose.yml`**: multi-stage сборка
+  `trader-bot`, конфиг/модель/данные монтируются томами, `stop_grace_period: 30s`.
+
 #### План 08: чекпоинты без SQLite (безопасность зависимостей)
 - `langgraph` 0.2.5 с feature `sqlite` притягивает `sqlx` 0.8 →
   bundled `libsqlite3-sys` 0.30 (RUSTSEC-2026-0459) и `rsa` 0.9

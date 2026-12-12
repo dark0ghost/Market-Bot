@@ -101,6 +101,19 @@ async fn health() -> &'static str {
     "OK"
 }
 
+/// Minimal liveness endpoint for probes when the full dashboard is off
+/// (k8s liveness/readiness, compose healthchecks). Only `/api/health` and
+/// `/health` are served — no state, no auth, no trading surface.
+pub async fn start_health_server(host: &str, port: u16) -> anyhow::Result<()> {
+    let app = Router::new()
+        .route("/api/health", get(health))
+        .route("/health", get(health));
+    let listener = tokio::net::TcpListener::bind((host, port)).await?;
+    log::info!("Health endpoint listening on {host}:{port}");
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
 /// Status to answer instead of the handler, or `None` to let the request through.
 fn reject(
     method: &Method,

@@ -60,6 +60,33 @@ services:
         reservations:
           memory: 4g
 
+  # Trading bot. Mount a real account.json (never commit keys); for the
+  # dashboard inside the container set dashboard.host = "0.0.0.0" in the
+  # config and pass DASHBOARD_TOKEN, otherwise keep it loopback-only.
+  bot:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["--config", "/app/config/account.json"]
+    environment:
+      - RUST_LOG=${RUST_LOG:-info}
+      - DASHBOARD_TOKEN=${DASHBOARD_TOKEN:-}
+      - LOG_FILE=/app/data/bot.log
+    volumes:
+      - ./config:/app/config:ro
+      - ./models:/app/models:ro
+      - ./data:/app/data
+    ports:
+      # Dashboard + /api/health; publish only behind auth/token.
+      - "127.0.0.1:8080:8080"
+    # SIGTERM starts the graceful path (grid bots cancel resting orders);
+    # give it time before docker falls back to SIGKILL.
+    stop_grace_period: 30s
+    depends_on:
+      redis:
+        condition: service_started
+    restart: unless-stopped
+
 volumes:
   perplexica_data:
   redis_data:

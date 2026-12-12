@@ -463,6 +463,18 @@ async fn main() -> Result<()> {
         log::info!("Dashboard on port {}", port);
     }
 
+    // Liveness probes without the dashboard: config `[dashboard].health_port`.
+    if let Some(dash) = &config.dashboard
+        && let Some(port) = dash.health_port
+    {
+        let host = dash.host.clone();
+        tokio::spawn(async move {
+            if let Err(e) = api::start_health_server(&host, port).await {
+                log::error!("Health server error: {}", e);
+            }
+        });
+    }
+
     // ── 8. Per-account execution ──────────────────────────────────────
     let services = AiServices {
         technical_analyzer: &technical_analyzer,
@@ -478,10 +490,35 @@ async fn main() -> Result<()> {
         tinvest_data: tinvest_data.as_deref(),
         llm_configured: config.llm_config.is_some(),
     };
-    // One Ctrl+C watcher for the whole process, fanned out to the account loop
-    // and every GridBot via a watch channel.
+    // One shutdown watcher for the whole process, fanned out to the account
+    // loop and every GridBot. Handles both Ctrl+C and SIGTERM (`docker stop`,
+    // `systemctl stop`), so containers shut down gracefully instead of being
+    // killed after their stop timeout.
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            match signal(SignalKind::terminate()) {
+                Ok(mut sigterm) => {
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {
+                            log::info!("Ctrl+C received, shutting down...");
+                        }
+                        _ = sigterm.recv() => {
+                            log::info!("SIGTERM received, shutting down...");
+                        }
+                    }
+                }
+                Err(e) => {
+                    log::warn!("SIGTERM handler unavailable ({e}); falling back to Ctrl+C");
+                    if tokio::signal::ctrl_c().await.is_ok() {
+                        log::info!("Ctrl+C received, shutting down...");
+                    }
+                }
+            }
+        }
+        #[cfg(not(unix))]
         if tokio::signal::ctrl_c().await.is_ok() {
             log::info!("Ctrl+C received, shutting down...");
         }

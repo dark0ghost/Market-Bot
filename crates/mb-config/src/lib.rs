@@ -271,6 +271,11 @@ pub struct DashboardConfig {
     /// balances plus pause/resume. Set "0.0.0.0" only behind a reverse proxy.
     #[serde(default = "default_dashboard_host")]
     pub host: String,
+    /// Dedicated liveness port serving only `/api/health`. Runs even when
+    /// `enabled = false`, so orchestrators can probe the bot without exposing
+    /// balances or pause/resume. `None` = no standalone health server.
+    #[serde(default)]
+    pub health_port: Option<u16>,
 }
 
 fn default_dashboard_host() -> String {
