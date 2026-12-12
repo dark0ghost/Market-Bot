@@ -1,0 +1,30 @@
+[package]
+name = "mb-api"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+description = "Axum dashboard: status, portfolio, decisions, analysis feed, research metrics, pause/resume, auth middleware"
+license.workspace = true
+publish = false
+
+[dependencies]
+mb-core = { workspace = true }
+mb-analysis = { workspace = true }
+mb-decision = { workspace = true }
+mb-research = { workspace = true }
+mb-strategy = { workspace = true }
+axum = "0.7"
+tokio = { workspace = true, features = ["full"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+futures = "0.3"
+chrono = { version = "0.4.38", features = ["serde"] }
+log = "0.4.22"
+
+[lib]
+name = "mb_api"
+path = "src/lib.rs"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

@@ -5,9 +5,9 @@
 //! with its Ollama models up; the MCP server itself is spawned from
 //! `trader-bot/mcp-perplexica/server.py`.
 
-use trader_bot::mcp::client::{McpClient, McpTransport};
-use trader_bot::mcp::perplexica::ModelConfig;
-use trader_bot::mcp::perplexica_mcp::PerplexicaMcpClient;
+use mb_mcp::client::{McpClient, McpTransport};
+use mb_mcp::perplexica::ModelConfig;
+use mb_mcp::perplexica_mcp::PerplexicaMcpClient;
 
 fn model(provider: &str, key: &str) -> ModelConfig {
     ModelConfig {

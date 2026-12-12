@@ -1,38 +1,38 @@
-#![allow(async_fn_in_trait)]
-
 use anyhow::{Result, anyhow};
 use log::Level;
 use std::env;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use trader_bot::{api, config, logging};
+use mb_api as api;
+use mb_config as config;
+use trader_bot::logging;
 
-use trader_bot::agent::{OllamaQuery, ResearchAgent, TradingAgent};
-use trader_bot::analysis::{
+use llm_pipeline::OllamaProvider;
+use mb_analysis::{
     FinBertSentimentService, FundamentalDataService, NewsAnalyzer, NewsLlmService,
     NewsSentimentAnalyzer, RegimeDetector, TechnicalAnalyzer,
 };
-use trader_bot::config::{StrategyType, TradingConfig};
-use trader_bot::mcp::ollama::OllamaProvider;
-use trader_bot::ml_inference::nlp::FinBertInference;
+use mb_config::{StrategyType, TradingConfig};
+use mb_decision::agent::{OllamaQuery, ResearchAgent, TradingAgent};
+use mb_ml::nlp::FinBertInference;
 
-mod runtime;
+use mb_runtime as runtime;
 
+use mb_execution::PositionTracker;
 use runtime::account_runner::{
     AccountRuntime, AiServices, rule_strategy_kind, run_ai_account, run_grid_account,
 };
 use runtime::broker_setup::{AccountBroker, init_broker};
 use runtime::strategy_setup::create_strategy;
-use trader_bot::execution::PositionTracker;
 
 /// Research report storage per plan 08 stage 0: `[perplexica].research_dir`
 /// wins, otherwise the directory of the first account's `memory_path`.
 fn build_research_store(
     config: &TradingConfig,
-) -> Option<trader_bot::agent::research_report::ResearchStore> {
+) -> Option<mb_research::research_report::ResearchStore> {
+    use mb_research::research_report::ResearchStore;
     use std::time::Duration;
-    use trader_bot::agent::research_report::ResearchStore;
 
     let cfg = config.perplexica.as_ref()?;
     let dir: String = match &cfg.research_dir {
@@ -89,8 +89,120 @@ fn store_dir_description(config: &TradingConfig) -> String {
         })
 }
 
+/// `--export-decisions <out.jsonl>`: dump every account's decision memory
+/// (plan 08 dataset export) and exit. Read-only: no brokers, no LLM.
+fn export_decisions(config: &TradingConfig, out: &str) -> Result<()> {
+    use mb_decision::agent::memory::DecisionMemory;
+    use mb_decision::dataset::{DatasetRecord, export_jsonl};
+
+    let mut rows = Vec::new();
+    // Two accounts may point at one memory file; exporting it twice would
+    // duplicate every record.
+    let mut seen = std::collections::HashSet::new();
+    for account in &config.accounts {
+        let Some(memory_path) = account
+            .strategy
+            .parameters
+            .ai_config
+            .as_ref()
+            .and_then(|c| c.memory_path.clone())
+        else {
+            continue;
+        };
+        if !seen.insert(memory_path.clone()) {
+            continue;
+        }
+        let label = account
+            .account_id
+            .clone()
+            .unwrap_or_else(|| account.broker.clone());
+        let memory = match DecisionMemory::with_persistence(10_000, &memory_path) {
+            Ok(memory) => memory,
+            Err(e) => {
+                log::warn!("export: cannot read {memory_path}: {e}");
+                continue;
+            }
+        };
+        let before = rows.len();
+        rows.extend(
+            memory
+                .records()
+                .iter()
+                .map(|record| DatasetRecord::from_decision(&label, record)),
+        );
+        log::info!(
+            "export: {} decisions from {label} ({memory_path})",
+            rows.len() - before
+        );
+    }
+
+    if rows.is_empty() {
+        log::warn!("export: no decision memory found for any account");
+    }
+    let written = export_jsonl(std::path::Path::new(out), &rows)?;
+    log::info!("export: {written} decisions written to {out}");
+    Ok(())
+}
+
+/// `--regression <dataset.jsonl>`: replay the current agent over exported
+/// decisions and report agreement/outcome. Uses Ollama, no brokers.
+async fn run_regression(
+    dataset: &str,
+    json_out: Option<&str>,
+    model_name: &str,
+    ollama: OllamaProvider,
+) -> Result<()> {
+    use mb_decision::dataset::{ReplayConfig, read_jsonl, replay};
+
+    let records = read_jsonl(std::path::Path::new(dataset))?;
+    log::info!("regression: {} records from {dataset}", records.len());
+    let agent = TradingAgent::new(
+        Box::new(OllamaQuery::new(ollama)),
+        model_name.to_string(),
+        None,
+    )?;
+    let report = replay(&agent, &records, &ReplayConfig::default()).await;
+    print!("{}", report.to_text());
+    if let Some(path) = json_out {
+        std::fs::write(path, report.to_json()?)?;
+        log::info!("regression: JSON report written to {path}");
+    }
+    Ok(())
+}
+
+/// `--help` text: every flag the binary understands, in one place.
+const USAGE: &str = "\
+trader-bot — торговый бот Market-Bot
+
+Использование: trader-bot [ОПЦИИ]
+
+Опции:
+  --config <path>              конфиг (по умолчанию trader-bot/config/account.json,
+                               также читается CONFIG_PATH)
+  --replay <candles.csv>       офлайн-бэктест по CSV со свечами, без брокеров
+  --export-candles <out.csv>   выгрузить свечи первого инструмента и выйти
+  --export-decisions <out.jsonl>  память решений аккаунтов в датасет (JSONL)
+  --regression <dataset.jsonl> регрессионный прогон текущего агента по датасету
+  --regression-json <path>     сохранить отчёт регрессии в JSON
+  -h, --help                   эта справка
+  -V, --version                версия
+
+Переменные окружения:
+  CONFIG_PATH, RUST_LOG, LOG_FILE, LOG_WEBHOOK, DASHBOARD_TOKEN
+";
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Arguments that must work without config, logging or brokers.
+    if env::args().any(|a| a == "--help" || a == "-h") {
+        print!("{USAGE}");
+        return Ok(());
+    }
+    if env::args().any(|a| a == "--version" || a == "-V") {
+        println!("trader-bot {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+
     // ── 0. Logger ─────────────────────────────────────────────────────
     let log_webhook = env::var("LOG_WEBHOOK").ok();
     let log_file = env::var("LOG_FILE").ok();
@@ -136,6 +248,11 @@ async fn main() -> Result<()> {
         return runtime::strategy_setup::replay(&config, &csv).await;
     }
 
+    // Plan 08 dataset export: decision memory -> JSONL, then exit.
+    if let Some(out) = config::flag_value(env::args(), "--export-decisions") {
+        return export_decisions(&config, &out);
+    }
+
     // ── 2. LLM ────────────────────────────────────────────────────────
     let llm_config = config.llm_config.as_ref();
     let ollama = if let Some(c) = llm_config {
@@ -147,6 +264,12 @@ async fn main() -> Result<()> {
         .map(|c| c.model.clone())
         .unwrap_or_else(|| "fin-expert".to_string());
     log::info!("LLM: {}", model_name);
+
+    // Plan 08 regression run: replay exported decisions through this agent.
+    if let Some(dataset) = config::flag_value(env::args(), "--regression") {
+        let json_out = config::flag_value(env::args(), "--regression-json");
+        return run_regression(&dataset, json_out.as_deref(), &model_name, ollama.clone()).await;
+    }
 
     // ── 3. Analysis services ──────────────────────────────────────────
     let news_analyzer = NewsAnalyzer::new(vec![
@@ -188,6 +311,8 @@ async fn main() -> Result<()> {
         (Arc::new(NewsLlmService::new(ollama.clone())), None)
     };
 
+    // One metrics registry shared by the legacy agent and the graph runner.
+    let research_metrics = Arc::new(mb_research::ResearchMetrics::new());
     let research_agent: Option<Arc<ResearchAgent>> = match (&config.perplexica, use_perplexica) {
         (Some(cfg), true) => {
             log::info!(
@@ -214,7 +339,7 @@ async fn main() -> Result<()> {
                 }
                 None => agent,
             };
-            Some(Arc::new(agent))
+            Some(Arc::new(agent.with_metrics(research_metrics.clone())))
         }
         (None, true) => {
             log::warn!("use_perplexica is set but no [perplexica] config section - skipping");
@@ -226,7 +351,7 @@ async fn main() -> Result<()> {
     // ── 3a2. Finam MCP data tool (analysis-only) ──────────────────────
     // Candles/quotes for accounts without a Tinkoff SDK. Read-only: Finam
     // provides no account management over MCP (2026-12-11).
-    let finam_data: Option<Arc<trader_bot::broker::finam_mcp::FinamMcpData>> = {
+    let finam_data: Option<Arc<mb_broker::finam_mcp::FinamMcpData>> = {
         let finam_cred = config
             .credential
             .additional_keys
@@ -239,24 +364,22 @@ async fn main() -> Result<()> {
             .and_then(|a| a.account_id.clone());
         match (finam_cred, finam_account) {
             (Some(cred), Some(account_id)) => {
-                match trader_bot::mcp::client::McpClient::connect(
-                    trader_bot::mcp::client::McpTransport::StdioChild {
-                        command: "uvx".into(),
-                        args: vec!["finam-mcp-server@0.2.0".into()],
-                        env: [
-                            ("FINAM_API_KEY".to_string(), cred.api_key.clone()),
-                            ("FINAM_ACCOUNT_ID".to_string(), account_id),
-                        ]
-                        .into(),
-                    },
-                )
+                match mb_mcp::client::McpClient::connect(mb_mcp::client::McpTransport::StdioChild {
+                    command: "uvx".into(),
+                    args: vec!["finam-mcp-server@0.2.0".into()],
+                    env: [
+                        ("FINAM_API_KEY".to_string(), cred.api_key.clone()),
+                        ("FINAM_ACCOUNT_ID".to_string(), account_id),
+                    ]
+                    .into(),
+                })
                 .await
                 {
                     Ok(client) => {
                         log::info!("Finam MCP data tool: connected (analysis-only)");
-                        Some(Arc::new(trader_bot::broker::finam_mcp::FinamMcpData::new(
-                            Arc::new(client),
-                        )))
+                        Some(Arc::new(mb_broker::finam_mcp::FinamMcpData::new(Arc::new(
+                            client,
+                        ))))
                     }
                     Err(e) => {
                         log::warn!("Finam MCP data tool unavailable ({e})");
@@ -271,7 +394,7 @@ async fn main() -> Result<()> {
     // ── 3a3. T-Invest MCP data tool (analysis-only) ───────────────────
     // Candles/quotes for accounts without a Tinkoff SDK (mock/finam
     // accounts). Read-only: trading goes through the gRPC SDK broker.
-    let tinvest_data: Option<Arc<trader_bot::broker::t_invest_mcp::TInvestMcpData>> = {
+    let tinvest_data: Option<Arc<mb_broker::t_invest_mcp::TInvestMcpData>> = {
         let has_data_consumer = config
             .accounts
             .iter()
@@ -279,23 +402,21 @@ async fn main() -> Result<()> {
         let token = &config.credential.token;
         if has_data_consumer && !token.is_empty() && !token.contains("YOU") {
             let endpoint = if matches!(config.mode, config::WorkingMode::Sandbox) {
-                trader_bot::broker::t_invest_mcp::SANDBOX_URL
+                mb_broker::t_invest_mcp::SANDBOX_URL
             } else {
-                trader_bot::broker::t_invest_mcp::PROD_URL
+                mb_broker::t_invest_mcp::PROD_URL
             };
-            match trader_bot::mcp::client::McpClient::connect(
-                trader_bot::mcp::client::McpTransport::Http {
-                    endpoint: endpoint.to_string(),
-                    auth_header: token.clone(),
-                },
-            )
+            match mb_mcp::client::McpClient::connect(mb_mcp::client::McpTransport::Http {
+                endpoint: endpoint.to_string(),
+                auth_header: token.clone(),
+            })
             .await
             {
                 Ok(client) => {
                     log::info!("T-Invest MCP data tool: connected (analysis-only)");
-                    Some(Arc::new(
-                        trader_bot::broker::t_invest_mcp::TInvestMcpData::new(Arc::new(client)),
-                    ))
+                    Some(Arc::new(mb_broker::t_invest_mcp::TInvestMcpData::new(
+                        Arc::new(client),
+                    )))
                 }
                 Err(e) => {
                     log::warn!("T-Invest MCP data tool unavailable ({e})");
@@ -308,17 +429,18 @@ async fn main() -> Result<()> {
     };
 
     // ── 3b. Research graph (plan 08, off by default) ──────────────────
-    let graph_researcher: Option<Arc<trader_bot::agent::research_graph::ResearchGraphRunner>> =
+    let graph_researcher: Option<Arc<mb_research::research_graph::ResearchGraphRunner>> =
         match config.research.as_ref().filter(|r| r.enabled) {
             Some(cfg) => {
                 let perplexica_cfg = config
                     .perplexica
                     .as_ref()
                     .ok_or_else(|| anyhow!("[research].enabled requires a [perplexica] section"))?;
-                match trader_bot::agent::research_graph::ResearchGraphRunner::from_config(
+                match mb_research::research_graph::ResearchGraphRunner::from_config(
                     cfg,
                     perplexica_cfg,
                     ollama.clone(),
+                    research_metrics.clone(),
                 )
                 .await
                 {
@@ -378,13 +500,13 @@ async fn main() -> Result<()> {
                 )
             })?;
         let p = &account.strategy.parameters;
-        let interval = trader_bot::core::CandleInterval::parse(&p.interval_size)
-            .unwrap_or(trader_bot::core::CandleInterval::Min5);
+        let interval = mb_core::CandleInterval::parse(&p.interval_size)
+            .unwrap_or(mb_core::CandleInterval::Min5);
         let bars = ab
             .broker
             .candles(&instrument.ticker, interval, p.days_back_to_consider.max(1))
             .await?;
-        trader_bot::backtest::write_csv(std::path::Path::new(&out), &bars)?;
+        mb_backtest::write_csv(std::path::Path::new(&out), &bars)?;
         println!(
             "{} {} candles of {} ({}) -> {}",
             bars.len(),
@@ -400,7 +522,7 @@ async fn main() -> Result<()> {
     // One agent per account, shared by the registry strategy and the account loop:
     // two agents with the same memory_path meant two writers of one JSON.
     // `agents[i]` belongs to `account_brokers[i]`.
-    let mut strategy_registry = trader_bot::strategy::StrategyRegistry::new();
+    let mut strategy_registry = mb_strategy::StrategyRegistry::new();
     let mut agents: Vec<Option<Arc<TradingAgent>>> = Vec::with_capacity(account_brokers.len());
     for (account, _) in &account_brokers {
         let memory_path = account
@@ -440,13 +562,13 @@ async fn main() -> Result<()> {
     if let Some(dash) = &config.dashboard
         && dash.enabled
     {
-        let brokers: Vec<Arc<dyn trader_bot::core::Broker>> = account_brokers
+        let brokers: Vec<Arc<dyn mb_core::Broker>> = account_brokers
             .iter()
             .map(|(_, ab)| ab.broker.clone())
             .collect();
         // Decision histories for `/api/decisions`: the same Arc memories the
         // agents keep writing through after they move into the account loop.
-        let decisions: Vec<Arc<std::sync::RwLock<trader_bot::agent::DecisionMemory>>> =
+        let decisions: Vec<Arc<std::sync::RwLock<mb_decision::agent::DecisionMemory>>> =
             agents.iter().flatten().map(|a| a.memory.clone()).collect();
         let state = Arc::new(api::AppState {
             brokers,
@@ -456,6 +578,7 @@ async fn main() -> Result<()> {
             decisions,
             analysis: analysis_feed.clone(),
             mode: format!("{:?}", config.mode).to_lowercase(),
+            research_metrics: Some(research_metrics.clone()),
         });
         let port = dash.port;
         let host = dash.host.clone();
@@ -467,6 +590,18 @@ async fn main() -> Result<()> {
         log::info!("Dashboard on port {}", port);
     }
 
+    // Liveness probes without the dashboard: config `[dashboard].health_port`.
+    if let Some(dash) = &config.dashboard
+        && let Some(port) = dash.health_port
+    {
+        let host = dash.host.clone();
+        tokio::spawn(async move {
+            if let Err(e) = api::start_health_server(&host, port).await {
+                log::error!("Health server error: {}", e);
+            }
+        });
+    }
+
     // ── 8. Per-account execution ──────────────────────────────────────
     let services = AiServices {
         technical_analyzer: &technical_analyzer,
@@ -475,17 +610,42 @@ async fn main() -> Result<()> {
         fundamental_data: &fundamental_data,
         ollama: &ollama,
         model_name: &model_name,
-        research: research_agent.as_deref(),
+        research: research_agent.as_ref(),
         finbert: finbert_inference.clone(),
-        graph_researcher: graph_researcher.as_deref(),
+        graph_researcher: graph_researcher.as_ref(),
         finam_data: finam_data.as_deref(),
         tinvest_data: tinvest_data.as_deref(),
         llm_configured: config.llm_config.is_some(),
     };
-    // One Ctrl+C watcher for the whole process, fanned out to the account loop
-    // and every GridBot via a watch channel.
+    // One shutdown watcher for the whole process, fanned out to the account
+    // loop and every GridBot. Handles both Ctrl+C and SIGTERM (`docker stop`,
+    // `systemctl stop`), so containers shut down gracefully instead of being
+    // killed after their stop timeout.
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            match signal(SignalKind::terminate()) {
+                Ok(mut sigterm) => {
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {
+                            log::info!("Ctrl+C received, shutting down...");
+                        }
+                        _ = sigterm.recv() => {
+                            log::info!("SIGTERM received, shutting down...");
+                        }
+                    }
+                }
+                Err(e) => {
+                    log::warn!("SIGTERM handler unavailable ({e}); falling back to Ctrl+C");
+                    if tokio::signal::ctrl_c().await.is_ok() {
+                        log::info!("Ctrl+C received, shutting down...");
+                    }
+                }
+            }
+        }
+        #[cfg(not(unix))]
         if tokio::signal::ctrl_c().await.is_ok() {
             log::info!("Ctrl+C received, shutting down...");
         }
@@ -600,6 +760,15 @@ async fn main() -> Result<()> {
     for task in grid_tasks {
         let _ = task.await;
     }
+    let research = research_metrics.snapshot();
+    log::info!(
+        "Research stats: {} runs, {} empty ({:.0}%), {} stale served, {} refresh failures",
+        research.runs,
+        research.empty,
+        research.empty_share() * 100.0,
+        research.stale_served,
+        research.refresh_failures
+    );
     log::info!("Shutdown.");
     Ok(())
 }

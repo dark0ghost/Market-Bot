@@ -1,6 +1,22 @@
 [workspace]
 resolver = "2"
-members = ["trader-bot"]
+members = [
+    "trader-bot",
+    "crates/llm-pipeline",
+    "crates/mb-core",
+    "crates/mb-ml",
+    "crates/mb-mcp",
+    "crates/mb-analysis",
+    "crates/mb-broker",
+    "crates/mb-research",
+    "crates/mb-decision",
+    "crates/mb-execution",
+    "crates/mb-config",
+    "crates/mb-strategy",
+    "crates/mb-api",
+    "crates/mb-backtest",
+    "crates/mb-runtime",
+]
 
 [workspace.package]
 version = "0.3.0"
@@ -19,6 +35,21 @@ anyhow = "1.0.99"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 reqwest = "0.12.15"
+ollama-rs = "0.3.1"
+llm-pipeline = { path = "crates/llm-pipeline" }
+mb-core = { path = "crates/mb-core" }
+mb-ml = { path = "crates/mb-ml" }
+mb-mcp = { path = "crates/mb-mcp" }
+mb-analysis = { path = "crates/mb-analysis" }
+mb-broker = { path = "crates/mb-broker" }
+mb-research = { path = "crates/mb-research" }
+mb-decision = { path = "crates/mb-decision" }
+mb-execution = { path = "crates/mb-execution" }
+mb-config = { path = "crates/mb-config" }
+mb-strategy = { path = "crates/mb-strategy" }
+mb-api = { path = "crates/mb-api" }
+mb-backtest = { path = "crates/mb-backtest" }
+mb-runtime = { path = "crates/mb-runtime" }
 
 # ─── docs.rs metadata ────────────────────────────────────────────────
 [workspace.metadata.docs.rs]

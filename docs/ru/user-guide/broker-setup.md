@@ -183,7 +183,7 @@ Finam использует `@` как разделитель в идентифи
 ### Использование
 
 ```rust
-use trader_bot::broker::MockBroker;
+use mb_broker::MockBroker;
 
 let broker = MockBroker::new("test".to_string(), 1_000_000.0);
 broker.set_price("SBER", 250.0);

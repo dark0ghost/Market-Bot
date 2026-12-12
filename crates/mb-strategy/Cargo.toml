@@ -1,0 +1,29 @@
+[package]
+name = "mb-strategy"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+description = "Trading strategies: grid, interval, momentum, mean reversion, multi-vote, AI, calendar and registry"
+license.workspace = true
+publish = false
+
+[dependencies]
+mb-core = { workspace = true }
+mb-config = { workspace = true }
+mb-analysis = { workspace = true }
+mb-broker = { workspace = true }
+mb-decision = { workspace = true }
+mb-execution = { workspace = true }
+ta = "0.5.0"
+t-invest-sdk = "0.18.0"
+serde = { workspace = true }
+anyhow = { workspace = true }
+async-trait = "0.1"
+chrono = { version = "0.4.38", features = ["serde"] }
+tokio = { workspace = true }
+log = "0.4.22"
+llm-pipeline = { workspace = true }
+
+[lib]
+name = "mb_strategy"
+path = "src/lib.rs"

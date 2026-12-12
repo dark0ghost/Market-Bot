@@ -36,56 +36,71 @@ AI-powered торговая система для торговли на Моск
 - Резервирование баланса
 
 ### Интеграции
-- **Tinkoff Invest API**: Торги на Московской бирже
-- **Ollama LLM**: Локальная языковая модель для анализа
-- **DuckDuckGo**: Поиск новостей
+- **Tinkoff Invest API / T-Invest MCP**: торги на Московской бирже
+- **Finam Trade API / Finam MCP**: торги и котировки; MCP — только данные, без торговли
+- **Ollama LLM**: локальная языковая модель для анализа
 - **Perplexica**: AI-поисковик для анализа компаний и новостей
+- **Redis**: хранение research-отчётов и счётчиков токенов
 
 ## 🏗 Архитектура
 
 ```
-ai-trade-bot/
-├── trader-bot/             # Основной торговый бот (Rust)
-│   ├── src/
-│   │   ├── main.rs         # Точка входа
-│   │   ├── core/           # Broker-agnostic types & traits
-│   │   ├── broker/         # Broker impls (Tinkoff, Mock, Finam)
-│   │   ├── ml_inference/   # ONNX inference (FinBERT NLP, Time-Series)
-│   │   ├── strategy/       # Trading strategies (Grid, Interval, etc.)
-│   │   ├── execution/      # Order execution
-│   │   ├── client/         # API clients
-│   │   ├── config/         # Configuration
-│   │   └── api/            # Dashboard (Axum)
+Market-Bot/
+├── crates/                 # Workspace-библиотеки (ациклический граф)
+│   ├── mb-core/            # Доменные типы, трейт Broker, риск-лимиты
+│   ├── llm-pipeline/       # Транспорт Ollama и разбор ответов
+│   ├── mb-ml/              # ONNX-инференс FinBERT с hot-reload
+│   ├── mb-mcp/             # MCP-транспорт + Perplexica (только анализ)
+│   ├── mb-analysis/        # Теханализ, новости/LLM-настроения, фундаментал, режимы
+│   ├── mb-broker/          # T-Invest, Finam, MCP-фиды данных, mock
+│   ├── mb-research/        # ResearchAgent, LangGraph, ResearchReport, Redis-стор
+│   ├── mb-decision/        # TradingAgent, supervisor, калибровка, ансамбль, датасет
+│   ├── mb-execution/       # Position manager/tracker, risk gate, TWAP/VWAP
+│   ├── mb-config/          # Схема конфига: аккаунты, инструменты, стратегии, риск
+│   ├── mb-strategy/        # Grid, interval, momentum, mean reversion, multi, AI
+│   ├── mb-api/             # Axum-дашборд, health-сервер, лента анализа
+│   ├── mb-backtest/        # Офлайн-прогон свечей (broker без заглядывания вперёд)
+│   └── mb-runtime/         # Цикл аккаунта, broker/strategy setup, исполнение, сайзинг
+├── trader-bot/             # Бинарь: аргументы, логирование, процессный цикл
 │   └── config/             # Config files
-├── ollama/                 # Ollama config for LLM
 ├── training/               # ML training pipeline
 │   └── finbert_sft/        # FinBERT SFT (Supervised Fine-Tuning)
 ├── models/                 # ONNX model artifacts
 │   └── finbert/            # FinBERT ONNX model
-└── ollama/                 # Docker container with Ollama + fin-expert
+├── ollama/                 # Ollama config for LLM
+├── Dockerfile              # Multi-stage образ бота
+└── docker-compose.yml      # redis, perplexica, ollama, bot
 ```
 
 ### Data Flow
 
 ```mermaid
 flowchart TB
-    subgraph Layer1["Layer 1: Real-Time Trading (Rust)"]
-        RT[Trading Core<br/>Tokio + Ort]
-        WS[WebSocket OrderBook]
-        RT -->|features| ONNX[ONNX Inference<br/>FinBERT NLP]
-        RT --> REDIS[Redis<br/>State & Cache]
+    subgraph Live["Онлайн-торговля (Rust, в процессе бота)"]
+        MD[Свечи + стакан<br/>T-Invest / Finam / MCP] --> IND[Индикаторы, режим рынка]
+        NEWS[Новости RSS] --> SENT[FinBERT ONNX / Ollama]
+        IND --> DEC
+        SENT --> DEC
+        RES[ResearchReport] --> DEC
+        DEC[Analyst → Supervisor → Risk] --> EXEC[Исполнение: лимит/маркет, стопы]
+        EXEC --> BROKER[(Брокер)]
+        EXEC --> MEM[(DecisionMemory)]
     end
-    subgraph Layer2["Layer 2: Near-Real-Time Context"]
-        PERP[Perplexica API]
-        CS[Context Service]
-        PERP --> CS --> REDIS
+
+    subgraph Research["Research (план 08)"]
+        PERP[Perplexica REST/MCP] --> AGENT[ResearchAgent / LangGraph]
+        OLL[Ollama] --> AGENT
+        AGENT --> STORE[(Redis / файлы<br/>ResearchReport)]
+        STORE --> RES
     end
-    subgraph Layer3["Layer 3: Offline Training"]
-        CT[Collect Trades<br/>Rust → Parquet]
-        FT[FinBERT SFT<br/>PyTorch → ONNX]
-        CT --> FT -->|model.onnx| MODELS[(models/)]
+
+    subgraph Offline["Офлайн"]
+        MEM -->|--export-decisions| DS[dataset.jsonl]
+        DS -->|--regression| DEC
+        RSS[Сбор новостей + LLM-разметка] --> SFT[FinBERT SFT<br/>PyTorch → ONNX]
+        SFT -->|model.onnx| MODELS[(models/finbert)]
+        MODELS -->|hot-reload| SENT
     end
-    MODELS -->|hot-reload| ONNX
 ```
 
 ## ⚡ Быстрый старт
@@ -130,6 +145,20 @@ cargo run -p trader-bot
 
 # Запуск с логированием
 RUST_LOG=info cargo run -p trader-bot
+```
+
+### 5. Офлайн-инструменты
+
+```bash
+# Бэктест стратегии по CSV со свечами
+cargo run -p trader-bot -- --replay candles.csv
+
+# Выгрузка памяти решений в датасет (JSONL)
+cargo run -p trader-bot -- --export-decisions data/decisions.jsonl
+
+# Регрессионный прогон текущего промпта/research по датасету
+cargo run -p trader-bot -- --regression data/decisions.jsonl \
+  --regression-json data/regression.json
 ```
 
 ## ⚙️ Конфигурация
@@ -276,7 +305,7 @@ AI-поисковая система для глубокого анализа к
 | Evaluation | `evaluate.py` | Classification report, confusion matrix |
 | Export | `export_onnx.py` | Экспорт в ONNX с dynamic axes для batch/sequence |
 
-**Инференс в Rust (`trader-bot/src/ml_inference/`):**
+**Инференс в Rust (`crates/mb-ml/src/`):**
 
 - `session.rs` - ORT session pool с hot-reload (notify)
 - `nlp.rs` - FinBERT tokenizer + inference + softmax
@@ -297,8 +326,8 @@ python training/finbert_sft/export_onnx.py  # → models/finbert/model.onnx
 
 ### Анализ новостей
 
-- Источники: Tinkoff, Investing.com, Bloomberg
-- LLM-анализ тональности
+- Источники RSS: Interfax, Vedomosti, TASS, Prime, RBC
+- LLM-анализ тональности (Ollama) или FinBERT ONNX
 - Выделение ключевых событий
 
 ## 📚 Примеры использования

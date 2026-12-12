@@ -2,6 +2,176 @@
 
 Все изменения в проекте Market Bot.
 
+## [Unreleased] - 2026-12-11
+
+### Изменено
+
+#### Крейт `llm-pipeline` выделен из `trader-bot`
+- Транспорт и парсинг LLM (`OllamaProvider`, trait `LlmProvider`,
+  `extract_json_block`) переехали в workspace-крейт
+  `crates/llm-pipeline` — направление зависимостей теперь
+  компилятор-гарантированное (крейт не знает о трейдинге), `trader-bot`
+  ре-экспортирует через `trader_bot::mcp::…` для совместимости.
+- Из зависимостей `trader-bot` убран `ollama-rs` (переехал в `llm-pipeline`,
+  фичи `stream`/`macros`/`tool-implementations` не использовались).
+
+#### `trader-bot` разложен на workspace-крейты
+- `crates/mb-core` — доменные типы, trait `Broker`, `RiskManagementConfig`
+  (leaf, без зависимостей от бота).
+- `crates/mb-ml` — FinBERT ONNX (сессия + горячая перезагрузка).
+- `crates/mb-mcp` — MCP-транспорт и Perplexica (`PerplexicaConfig`).
+- `crates/mb-analysis` — теханализ, новости/LLM-сентимент, фундаментал, режим.
+- `crates/mb-broker` — брокеры T-Invest/Finam/MCP-data/mock и SDK-клиенты
+  (`client`: market data, order book, portfolio).
+- `crates/mb-research` — `ResearchAgent`, граф плана 08, `ResearchReport`,
+  файловый и Redis-сторы, `ResearchGraphConfig`.
+- `crates/mb-decision` — `TradingAgent`, supervisor (analyst+risk),
+  калибровка, память решений, ансамбль предсказателей.
+- `crates/mb-execution` — `PositionManager`/`PositionTracker`, pre-trade
+  risk gate, TWAP/VWAP, контракт `ExecutionProvider`.
+- Граф зависимостей ациклический: `mb-core` → `mb-ml`/`mb-mcp`/`llm-pipeline`
+  → `mb-analysis` → `mb-broker`/`mb-research` → `mb-decision` → `mb-execution`
+  → `trader-bot`. В `trader-bot` остались `main`, runtime, стратегии, API и
+  конфиг; старые модули (`agent`, `broker`, `provider`, `execution`, `client`)
+  — тонкие ре-экспорты, поэтому прежние пути `trader_bot::…` работают.
+- `langgraph`/`redis` переехали из `trader-bot` в `mb-research`.
+
+#### Вторая волна: `mb-config`, `mb-strategy`, `mb-api`, `mb-backtest`
+- `crates/mb-config` — вся схема конфигурации (`TradingConfig`, `AccountConfig`,
+  `StrategyParameters`, `GridConfig`, `AiConfig`, `RiskManagementConfig` re-export,
+  `PerplexicaConfig`/`ResearchGraphConfig`). Конфиги стратегий
+  (`MomentumConfig`, `MeanReversionConfig`, `IntervalConfig`) переехали сюда же,
+  чтобы разорвать цикл «config ↔ strategy»: стратегии импортируют их из
+  `mb-config`.
+- `crates/mb-strategy` — grid/interval/momentum/mean-reversion/multi/AI,
+  торговый календарь и реестр стратегий.
+- `crates/mb-api` — Axum-дашборд: статус/портфель/позиции/ордера/решения/анализ,
+  pause/resume, bearer-токен и CSRF-проверка, `AnalysisFeed`.
+- `crates/mb-backtest` — офлайн-воспроизведение свечей (`ReplayBroker`, `Costs`,
+  `run`, CSV I/O).
+- Зависимости `trader-bot`: убраны `axum`, `ta`, `futures`, `serde`, `async-trait`;
+  остались только рантайм-модули (`main`, `runtime`, `logging`, `error`) и
+  ре-экспорты. Финальный граф:
+  `mb-core → … → mb-config → mb-strategy → mb-api/mb-backtest → trader-bot`.
+
+#### Третья волна: чистка швов после сплита
+- Удалены ре-экспортные шимы `trader-bot/src/{agent,broker,provider,execution,
+  core,strategy,config,api}` и `backtest.rs`. Внутренние ссылки переведены
+  на `mb_*`-крейты; в `trader-bot` остались только `main`, `runtime`,
+  `logging`, `error` и корневые ре-экспорты типов (`trader_bot::TechnicalAnalyzer`
+  и т.п.).
+- Убрано ребро `mb-decision → mb-broker`: `DecisionContext.candles` и
+  `PredictionContext.candles` теперь `Vec<mb_core::Candle>` вместо
+  `mb_broker::client::order_book::OrderBookLevel`; z-score читает `close`.
+- Удалено поле `[research].checkpoint_db` — оно было мёртвым, пока
+  `langgraph` не перейдёт на `sqlx` 0.9+.
+- Из `trader-bot` убран `#![allow(async_fn_in_trait)]`: `async fn` в трейтах
+  больше не объявляются, trait `LogDestination` синхронный.
+- `plans/MIGRATION_STATUS.md` помечен как исторический снапшот (планы 01 и 02
+  закрыты), примеры в `docs/{ru,en}/user-guide/broker-setup.md` используют
+  `mb_broker::MockBroker`.
+
+#### Инфраструктура запуска (пункт 3)
+- **Graceful shutdown по SIGTERM**: вотчер остановки слушает Ctrl+C и SIGTERM
+  (`docker stop` / `systemctl stop`), флаг раздаётся циклу аккаунтов и GridBot'ам
+  через `watch`; grid-боты успевают снять выставленные ордера.
+- **Standalone `/api/health`**: `[dashboard].health_port` поднимает отдельный
+  liveness-сервер (`/api/health` и `/health`) даже при `dashboard.enabled = false` —
+  для k8s-проб и compose-healthcheck без раскрытия балансов и pause/resume.
+- **`Dockerfile` + сервис `bot` в `docker-compose.yml`**: multi-stage сборка
+  `trader-bot`, конфиг/модель/данные монтируются томами, `stop_grace_period: 30s`.
+
+#### Четвёртая волна: `mb-runtime`
+- `crates/mb-runtime` — `account_runner`, `broker_setup`, `decision_map`,
+  `order_execution`, `order_sizing`, `strategy_setup` (~1800 строк). В
+  `trader-bot` остались `main.rs` (аргументы, логирование, процессный цикл),
+  `logging` и `error`; из зависимостей убраны `t-invest-sdk` и `prost-types`.
+
+#### Контейнер: корректные пути и секреты вне образа
+- `docker-compose.yml`: сервис `bot` монтировал `./config`, которого в
+  репозитории нет (Docker создавал пустой каталог, и бот падал на загрузке
+  конфига). Теперь монтируется `./trader-bot/config`; `./data` по-прежнему
+  общий том под `memory_path`/`research_dir`/`LOG_FILE`.
+- `.dockerignore`: `trader-bot/config/`, `trader-bot/data/` и `data/` не
+  попадают в контекст сборки — `account.json` с токенами не становится слоем.
+- Dockerfile: обе стадии на Debian trixie (`rust:1-slim-trixie` →
+  `debian:trixie-slim`, glibc 2.41). Bookworm не годится: предсобранный
+  ONNX Runtime из `ort-sys` ссылается на символы glibc 2.38+
+  (`__isoc23_strtoull`), и линковка падает. В builder добавлен `g++`
+  (транзитивная зависимость собирает C++ через cc-rs), в рантайм —
+  `libssl3t64` (имя пакета в trixie).
+
+#### Наблюдаемость research в дашборде
+- `GET /api/research/metrics` — счётчики `ResearchMetrics`: запуски, пустые
+  отчёты и их доля, отданные устаревшие отчёты, сбои фоновых обновлений,
+  плюс пороги WARN, чтобы правило алерта совпадало с логгером. При
+  выключенном Perplexica отвечает `enabled: false`, а не нулями.
+- На странице дашборда — карточки «Research runs / Empty reports / Refresh
+  failures»; доля пустых и сбои подсвечиваются по тем же порогам.
+- `AppState.research_metrics` — `Option<Arc<ResearchMetrics>>`; `mb-api`
+  получил зависимость `mb-research` (цикла нет).
+
+#### CLI: справка и версия
+- `--help`/`-h` и `--version`/`-V` работают до загрузки конфига и
+  инициализации логгера: бот больше не пытается стартовать на `--help`.
+  В справке перечислены все офлайн-флаги (`--replay`, `--export-candles`,
+  `--export-decisions`, `--regression`) и переменные окружения.
+
+#### План 08: экспорт решений и регрессионный прогон
+- `--export-decisions <out.jsonl>` — память решений всех аккаунтов в JSONL:
+  тикер, действие, уверенность, цены, PnL/R, провайдер, исход и текст
+  research. `DecisionRecord` получил `research_text` (`#[serde(default)]`,
+  старые файлы читаются), `TradingDecision` несёт его из контекста.
+- `--regression <dataset.jsonl>` — прогон текущей версии промпта/research по
+  датасету: доля совпавших действий и win-rate по совпавшим сделкам; отчёт
+  печатается, `--regression-json <path>` сохраняет его в JSON. Без SaaS.
+- `mb_decision::dataset` — `DatasetRecord`, `export_jsonl`/`read_jsonl`,
+  `replay` + `RegressionReport` с тестами (roundtrip, старые записи,
+  форматирование отчёта).
+
+#### План 08: ретраи, корреляция запусков и неблокирующий refresh
+- **Ретраи с backoff**: `[perplexica].retry_attempts` (по умолчанию 3) и
+  `retry_backoff_ms` (500 мс, удвоение до 8 с) для трёх поисков, поиска и
+  синтеза в графе. Упавший источник больше не обнуляет весь research-раунд.
+- **Correlation id**: каждый запуск получает `res-<тикер>-<hex>` в логах и в
+  `report.ext.research.run_id`; по нему связываются шаги графа и решение.
+- **Метрики в логах** (`mb_research::ResearchMetrics`): доля пустых отчётов
+  (WARN при >20% после 10 запусков), отдача устаревшего отчёта (WARN, если
+  возраст >2× порога refresh) и неудачные фоновые обновления. Сводка
+  печатается при shutdown.
+- **Этап 2 — неблокирующее обновление**: устаревший отчёт и в файловом
+  `ResearchStore`, и в Redis-сторе отдаётся сразу, а обновление уходит в
+  `tokio::spawn` (один refresh на тикер, дедуп по in-flight набору). Тик
+  больше не ждёт Perplexica/Ollama.
+- Удалён отладочный `eprintln!` из `ResearchGraph::run`.
+
+#### План 08: чекпоинты без SQLite (безопасность зависимостей)
+- `langgraph` 0.2.5 с feature `sqlite` притягивает `sqlx` 0.8 →
+  bundled `libsqlite3-sys` 0.30 (RUSTSEC-2026-0459) и `rsa` 0.9
+  (RUSTSEC-2023-0071), исправленных версий у `sqlx` 0.8 нет. Feature отключён,
+  граф использует `InMemorySaver`; поле `[research].checkpoint_db` удалено
+  до перехода `langgraph` на `sqlx` 0.9+. `cargo audit` снова 0 уязвимостей
+  (407 зависимостей вместо 472).
+
+#### Аналитические data-инструменты вместо MCP-трейдинга
+- Finam: владелец подтвердил — управление счётом через MCP недоступно.
+  Order-placement код удалён, `FinamMcpBroker` → `FinamMcpData`
+  (candles/quotes/book/account info), подключён к `get_candles_for_analysis`
+  как источник свечей для аккаунтов без SDK. `broker: "finam_mcp"` отклоняется
+  в `broker_setup` (торговля — `broker: "finam"` REST).
+- T-Invest: аналогично — `TInvestMcpBroker` → `TInvestMcpData`
+  (`invest_get_candles`/`get_market_values`/`get_orderbook`),
+  `broker: "t_invest_mcp"` отклоняется (торговля — `broker: "tinkoff"` gRPC SDK).
+- Каскад свечей в `get_candles_for_analysis`: SDK → T-Invest MCP → Finam MCP →
+  skip TA; чинит «No SDK for candle data — skipping TA» для mock/finam аккаунтов.
+
+#### Исправления безопасности и зависимости
+- `cargo audit`: 17 уязвимостей → 0 (`rmcp` 3.13, `quick-xml` 0.41, `ort` rc.15,
+  `tokio`/`rustls`/`serde_json`/`h2` — свежие).
+- `t-invest-sdk` 0.17.0 → 0.18.0.
+- План 08: этапы 0–1 выполнены (контракт `ResearchReport`, граф `langgraph`
+  0.2.5 in-process, Redis-хранилище отчётов, токен-гейт).
+
 ## [Unreleased] - 2026-07-31
 
 ### Добавлено

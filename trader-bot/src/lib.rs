@@ -1,40 +1,30 @@
-#![allow(async_fn_in_trait)]
+//! Market bot runtime library.
+//!
+//! Almost all logic lives in the workspace crates (`mb-core`, `mb-analysis`,
+//! `mb-broker`, `mb-research`, `mb-decision`, `mb-execution`, `mb-config`,
+//! `mb-strategy`, `mb-api`, `mb-backtest`). This crate keeps the binary, the
+//! runtime wiring and logging, plus a few root re-exports so the usual
+//! `trader_bot::Type` imports keep working.
 
-pub mod agent;
-pub mod analysis;
-pub mod backtest;
-pub mod client;
-pub mod config;
+/// Analysis pipeline — `mb-analysis` crate.
+pub use mb_analysis as analysis;
+/// MCP clients (generic transport + Perplexica) — `mb-mcp` crate.
+pub use mb_mcp as mcp;
+/// ML inference (FinBERT ONNX) — `mb-ml` crate.
+pub use mb_ml as ml_inference;
+
 pub mod error;
-pub mod execution;
-pub mod mcp;
-pub mod provider;
-pub mod strategy;
-
-// ─── New Architecture Modules ────────────────────────────────────────
-
-/// Broker-agnostic core types and traits
-pub mod core;
-
-/// Broker implementations (Tinkoff, Mock, etc.)
-pub mod broker;
-
-/// Web dashboard API
-pub mod api;
-
-/// ONNX-based ML inference (FinBERT, etc.)
-pub mod ml_inference;
 
 /// Polymorphic logging infrastructure
 pub mod logging;
 
-// ─── Re-exports for backward compatibility ───────────────────────────
+// ─── Re-exports for convenience ──────────────────────────────────────
 
 pub use analysis::{NewsArticle, NewsSentiment, Sentiment};
-pub use core::{OrderAction, OrderStatus};
 pub use error::BotError;
-pub use execution::{OrderResult, PositionManager, TradingExecutor};
-pub use strategy::{GridLevel, GridState, GridStrategy, OrderSide};
+pub use mb_core::{OrderAction, OrderStatus};
+pub use mb_execution::{OrderResult, PositionManager, TradingExecutor};
+pub use mb_strategy::{GridLevel, GridState, GridStrategy, OrderSide};
 
 pub use analysis::fundamental::{
     CompanyRating, DividendMetrics, FinancialHealthMetrics, FundamentalAnalysis,

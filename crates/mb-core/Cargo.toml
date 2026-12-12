@@ -1,0 +1,17 @@
+[package]
+name = "mb-core"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+description = "Core domain types and traits: candles, orders, portfolio, signals, market regime, broker contract, risk limits"
+license.workspace = true
+publish = false
+
+[dependencies]
+serde = { workspace = true }
+chrono = { version = "0.4.38", features = ["serde"] }
+anyhow = { workspace = true }
+async-trait = "0.1"
+
+[dev-dependencies]
+serde_json = { workspace = true }
