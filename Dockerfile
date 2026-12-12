@@ -3,7 +3,9 @@
 # data stay out of the image — mount them at runtime (secrets never bake in).
 
 # ─── Build stage ──────────────────────────────────────────────────────
-FROM rust:1-slim AS builder
+# Pin the Debian release: the runtime stage must have a glibc at least as new
+# as the builder's, otherwise the binary fails to start on the slim image.
+FROM rust:1-slim-bookworm AS builder
 WORKDIR /build
 # pkg-config/libssl-dev: reqwest's default TLS backend links OpenSSL.
 RUN apt-get update \

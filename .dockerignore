@@ -20,3 +20,8 @@ training/finbert_sft/data_backup/
 task.md
 tmp/
 temp/
+# Secrets and mutable state never enter the build context: the Dockerfile
+# copies `trader-bot` wholesale, and account.json must not become a layer.
+trader-bot/config/
+trader-bot/data/
+data/

@@ -87,6 +87,16 @@
   `trader-bot` остались `main.rs` (аргументы, логирование, процессный цикл),
   `logging` и `error`; из зависимостей убраны `t-invest-sdk` и `prost-types`.
 
+#### Контейнер: корректные пути и секреты вне образа
+- `docker-compose.yml`: сервис `bot` монтировал `./config`, которого в
+  репозитории нет (Docker создавал пустой каталог, и бот падал на загрузке
+  конфига). Теперь монтируется `./trader-bot/config`; `./data` по-прежнему
+  общий том под `memory_path`/`research_dir`/`LOG_FILE`.
+- `.dockerignore`: `trader-bot/config/`, `trader-bot/data/` и `data/` не
+  попадают в контекст сборки — `account.json` с токенами не становится слоем.
+- Dockerfile: билд-стейдж прибит к `rust:1-slim-bookworm`, чтобы glibc
+  рантайма (`debian:bookworm-slim`) была не старше, чем у сборки.
+
 #### Наблюдаемость research в дашборде
 - `GET /api/research/metrics` — счётчики `ResearchMetrics`: запуски, пустые
   отчёты и их доля, отданные устаревшие отчёты, сбои фоновых обновлений,
