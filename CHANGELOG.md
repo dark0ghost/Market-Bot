@@ -94,8 +94,12 @@
   общий том под `memory_path`/`research_dir`/`LOG_FILE`.
 - `.dockerignore`: `trader-bot/config/`, `trader-bot/data/` и `data/` не
   попадают в контекст сборки — `account.json` с токенами не становится слоем.
-- Dockerfile: билд-стейдж прибит к `rust:1-slim-bookworm`, чтобы glibc
-  рантайма (`debian:bookworm-slim`) была не старше, чем у сборки.
+- Dockerfile: обе стадии на Debian trixie (`rust:1-slim-trixie` →
+  `debian:trixie-slim`, glibc 2.41). Bookworm не годится: предсобранный
+  ONNX Runtime из `ort-sys` ссылается на символы glibc 2.38+
+  (`__isoc23_strtoull`), и линковка падает. В builder добавлен `g++`
+  (транзитивная зависимость собирает C++ через cc-rs), в рантайм —
+  `libssl3t64` (имя пакета в trixie).
 
 #### Наблюдаемость research в дашборде
 - `GET /api/research/metrics` — счётчики `ResearchMetrics`: запуски, пустые

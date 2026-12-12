@@ -5,7 +5,9 @@
 # ─── Build stage ──────────────────────────────────────────────────────
 # Pin the Debian release: the runtime stage must have a glibc at least as new
 # as the builder's, otherwise the binary fails to start on the slim image.
-FROM rust:1-slim-bookworm AS builder
+# Trixie (glibc 2.41) is required — the prebuilt ONNX Runtime that `ort-sys`
+# links references glibc 2.38+ symbols (__isoc23_*) that bookworm lacks.
+FROM rust:1-slim-trixie AS builder
 WORKDIR /build
 # pkg-config/libssl-dev: reqwest's default TLS backend links OpenSSL.
 # g++: some transitive build scripts compile C++ (cc-rs looks for `c++`).
@@ -19,9 +21,9 @@ COPY trader-bot ./trader-bot
 RUN cargo build --release -p trader-bot
 
 # ─── Runtime stage ────────────────────────────────────────────────────
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates libssl3 \
+    && apt-get install -y --no-install-recommends ca-certificates libssl3t64 \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /build/target/release/trader-bot /usr/local/bin/trader-bot
