@@ -58,6 +58,7 @@ pub fn hold_decision(ticker: &str, current_price: f64, rationale: &str) -> agent
         current_price,
         order_type: OrderType::Limit,
         fixed_quantity: None,
+        research_text: None,
     }
 }
 

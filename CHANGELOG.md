@@ -87,6 +87,18 @@
   `trader-bot` остались `main.rs` (аргументы, логирование, процессный цикл),
   `logging` и `error`; из зависимостей убраны `t-invest-sdk` и `prost-types`.
 
+#### План 08: экспорт решений и регрессионный прогон
+- `--export-decisions <out.jsonl>` — память решений всех аккаунтов в JSONL:
+  тикер, действие, уверенность, цены, PnL/R, провайдер, исход и текст
+  research. `DecisionRecord` получил `research_text` (`#[serde(default)]`,
+  старые файлы читаются), `TradingDecision` несёт его из контекста.
+- `--regression <dataset.jsonl>` — прогон текущей версии промпта/research по
+  датасету: доля совпавших действий и win-rate по совпавшим сделкам; отчёт
+  печатается, `--regression-json <path>` сохраняет его в JSON. Без SaaS.
+- `mb_decision::dataset` — `DatasetRecord`, `export_jsonl`/`read_jsonl`,
+  `replay` + `RegressionReport` с тестами (roundtrip, старые записи,
+  форматирование отчёта).
+
 #### План 08: ретраи, корреляция запусков и неблокирующий refresh
 - **Ретраи с backoff**: `[perplexica].retry_attempts` (по умолчанию 3) и
   `retry_backoff_ms` (500 мс, удвоение до 8 с) для трёх поисков, поиска и

@@ -296,6 +296,7 @@ mod tests {
         agent::TradingDecision {
             order_type: OrderType::Limit,
             fixed_quantity: None,
+            research_text: None,
             ticker: "SBER".to_string(),
             action: Action::Buy,
             confidence: 0.9,

@@ -46,6 +46,10 @@ pub fn signal_to_decision(ctx: &DecisionContext, signal: &Signal) -> agent::Trad
         .filter(|q| *q > 0);
 
     agent::TradingDecision {
+        research_text: ctx
+            .market_research
+            .as_ref()
+            .map(|r| r.prompt_text().to_string()),
         ticker: signal.ticker.clone(),
         action,
         confidence: signal.confidence,
@@ -92,6 +96,10 @@ pub fn supervisor_decision_to_trading(
     agent::TradingDecision {
         order_type: OrderType::Limit,
         fixed_quantity: None,
+        research_text: ctx
+            .market_research
+            .as_ref()
+            .map(|r| r.prompt_text().to_string()),
         ticker: ctx.ticker.clone(),
         action: sd.action,
         confidence: sd.confidence,

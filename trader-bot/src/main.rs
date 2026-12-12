@@ -89,6 +89,87 @@ fn store_dir_description(config: &TradingConfig) -> String {
         })
 }
 
+/// `--export-decisions <out.jsonl>`: dump every account's decision memory
+/// (plan 08 dataset export) and exit. Read-only: no brokers, no LLM.
+fn export_decisions(config: &TradingConfig, out: &str) -> Result<()> {
+    use mb_decision::agent::memory::DecisionMemory;
+    use mb_decision::dataset::{DatasetRecord, export_jsonl};
+
+    let mut rows = Vec::new();
+    // Two accounts may point at one memory file; exporting it twice would
+    // duplicate every record.
+    let mut seen = std::collections::HashSet::new();
+    for account in &config.accounts {
+        let Some(memory_path) = account
+            .strategy
+            .parameters
+            .ai_config
+            .as_ref()
+            .and_then(|c| c.memory_path.clone())
+        else {
+            continue;
+        };
+        if !seen.insert(memory_path.clone()) {
+            continue;
+        }
+        let label = account
+            .account_id
+            .clone()
+            .unwrap_or_else(|| account.broker.clone());
+        let memory = match DecisionMemory::with_persistence(10_000, &memory_path) {
+            Ok(memory) => memory,
+            Err(e) => {
+                log::warn!("export: cannot read {memory_path}: {e}");
+                continue;
+            }
+        };
+        let before = rows.len();
+        rows.extend(
+            memory
+                .records()
+                .iter()
+                .map(|record| DatasetRecord::from_decision(&label, record)),
+        );
+        log::info!(
+            "export: {} decisions from {label} ({memory_path})",
+            rows.len() - before
+        );
+    }
+
+    if rows.is_empty() {
+        log::warn!("export: no decision memory found for any account");
+    }
+    let written = export_jsonl(std::path::Path::new(out), &rows)?;
+    log::info!("export: {written} decisions written to {out}");
+    Ok(())
+}
+
+/// `--regression <dataset.jsonl>`: replay the current agent over exported
+/// decisions and report agreement/outcome. Uses Ollama, no brokers.
+async fn run_regression(
+    dataset: &str,
+    json_out: Option<&str>,
+    model_name: &str,
+    ollama: OllamaProvider,
+) -> Result<()> {
+    use mb_decision::dataset::{ReplayConfig, read_jsonl, replay};
+
+    let records = read_jsonl(std::path::Path::new(dataset))?;
+    log::info!("regression: {} records from {dataset}", records.len());
+    let agent = TradingAgent::new(
+        Box::new(OllamaQuery::new(ollama)),
+        model_name.to_string(),
+        None,
+    )?;
+    let report = replay(&agent, &records, &ReplayConfig::default()).await;
+    print!("{}", report.to_text());
+    if let Some(path) = json_out {
+        std::fs::write(path, report.to_json()?)?;
+        log::info!("regression: JSON report written to {path}");
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     // ── 0. Logger ─────────────────────────────────────────────────────
@@ -136,6 +217,11 @@ async fn main() -> Result<()> {
         return runtime::strategy_setup::replay(&config, &csv).await;
     }
 
+    // Plan 08 dataset export: decision memory -> JSONL, then exit.
+    if let Some(out) = config::flag_value(env::args(), "--export-decisions") {
+        return export_decisions(&config, &out);
+    }
+
     // ── 2. LLM ────────────────────────────────────────────────────────
     let llm_config = config.llm_config.as_ref();
     let ollama = if let Some(c) = llm_config {
@@ -147,6 +233,12 @@ async fn main() -> Result<()> {
         .map(|c| c.model.clone())
         .unwrap_or_else(|| "fin-expert".to_string());
     log::info!("LLM: {}", model_name);
+
+    // Plan 08 regression run: replay exported decisions through this agent.
+    if let Some(dataset) = config::flag_value(env::args(), "--regression") {
+        let json_out = config::flag_value(env::args(), "--regression-json");
+        return run_regression(&dataset, json_out.as_deref(), &model_name, ollama.clone()).await;
+    }
 
     // ── 3. Analysis services ──────────────────────────────────────────
     let news_analyzer = NewsAnalyzer::new(vec![

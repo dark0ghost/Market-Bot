@@ -10,4 +10,6 @@
 //! were previously locked in a module cycle.
 
 pub mod agent;
+/// Decision dataset export and regression replay (plan 08).
+pub mod dataset;
 pub mod provider;

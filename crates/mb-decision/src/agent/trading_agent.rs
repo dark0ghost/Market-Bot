@@ -62,6 +62,10 @@ pub struct TradingDecision {
     /// config: "each interval order is for N lots").
     #[serde(default)]
     pub fixed_quantity: Option<i32>,
+    /// Research report body the decision was made with (plan 08 dataset export:
+    /// a record without its context cannot be replayed for regression).
+    #[serde(default)]
+    pub research_text: Option<String>,
 }
 
 /// Action type
@@ -315,9 +319,14 @@ impl TradingAgent {
         // Get current position in lots
         let current_position = context.current_position.as_ref().map(|p| p.quantity);
 
+        let research_text = context
+            .market_research
+            .as_ref()
+            .map(|r| r.prompt_text().to_string());
         let decision = TradingDecision {
             order_type: OrderType::Limit,
             fixed_quantity: None,
+            research_text,
             ticker: context.ticker,
             action,
             confidence,
@@ -449,7 +458,8 @@ impl TradingAgent {
             decision.stop_loss,
             &decision.rationale,
             provider,
-        );
+        )
+        .with_research_text(decision.research_text.clone());
         let save_handle = {
             if let Ok(mut memory) = self.memory.write() {
                 memory.push_in_memory(record.clone());
@@ -685,9 +695,14 @@ impl TradingAgent {
         // Get current position in lots
         let current_position = context.current_position.as_ref().map(|p| p.quantity);
 
+        let research_text = context
+            .market_research
+            .as_ref()
+            .map(|r| r.prompt_text().to_string());
         Ok(TradingDecision {
             order_type: OrderType::Limit,
             fixed_quantity: None,
+            research_text,
             ticker: context.ticker.clone(),
             action,
             confidence,

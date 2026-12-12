@@ -20,6 +20,10 @@ pub struct DecisionRecord {
     pub rationale: String,
     pub provider: String,
     pub successful: Option<bool>,
+    /// Research body at decision time (plan 08 dataset/regression). `None` for
+    /// records written before the field existed or made without research.
+    #[serde(default)]
+    pub research_text: Option<String>,
 }
 
 impl DecisionRecord {
@@ -50,7 +54,14 @@ impl DecisionRecord {
             rationale: rationale.to_string(),
             provider: provider.to_string(),
             successful: None,
+            research_text: None,
         }
+    }
+
+    /// Attach the research body the decision was made with.
+    pub fn with_research_text(mut self, text: Option<String>) -> Self {
+        self.research_text = text;
+        self
     }
 
     /// Close the trade and compute PnL + R-multiple.

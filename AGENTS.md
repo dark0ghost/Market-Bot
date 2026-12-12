@@ -181,6 +181,8 @@ cargo build --release -p trader-bot
 | Update ONNX model | Replace `models/finbert/model.onnx` (auto hot-reload) |
 | Add dashboard route | Add handler in `crates/mb-api/src/routes/` |
 | Run data collection | `python training/data_collection/collect.py --merge` |
+| Export decision dataset | `cargo run -p trader-bot -- --export-decisions data/decisions.jsonl` |
+| Regression replay | `cargo run -p trader-bot -- --regression data/decisions.jsonl` |
 | Run training | `python training/finbert_sft/train.py` |
 | Export ONNX | `python training/finbert_sft/export_onnx.py` |
 
