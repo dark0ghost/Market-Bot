@@ -5,12 +5,15 @@
 //! [`research_store_redis::RedisReportStore`]).
 
 pub mod config;
+pub mod metrics;
 pub mod research;
 pub mod research_graph;
 pub mod research_report;
 pub mod research_store_redis;
+pub mod retry;
 
 pub use config::ResearchGraphConfig;
+pub use metrics::{ResearchMetrics, ResearchSnapshot};
 pub use research::ResearchAgent;
 pub use research_graph::{ResearchGraph, ResearchGraphRunner};
 pub use research_report::{

@@ -107,6 +107,11 @@ impl RedisReportStore {
             .ok()
     }
 
+    /// Refresh threshold (stage 2 background refresh bookkeeping).
+    pub fn refresh_after(&self) -> Duration {
+        self.refresh_after
+    }
+
     /// `Some(true)` when the stored report is older than the refresh
     /// threshold; `None` when there is no report.
     pub async fn is_stale(&self, ticker: &str) -> Option<bool> {

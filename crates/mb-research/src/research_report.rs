@@ -132,6 +132,11 @@ impl ResearchStore {
         }
     }
 
+    /// Refresh threshold used by the background-refresh logic (stage 2).
+    pub fn refresh_after(&self) -> Duration {
+        self.refresh_after
+    }
+
     fn path(&self, ticker: &str) -> PathBuf {
         self.dir.join(format!(
             "{}.research.json",

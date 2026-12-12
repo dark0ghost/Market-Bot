@@ -37,9 +37,9 @@ pub struct AiServices<'a> {
     pub ollama: &'a OllamaProvider,
     pub model_name: &'a str,
     /// Perplexica research, absent when use_perplexica is off
-    pub research: Option<&'a ResearchAgent>,
+    pub research: Option<&'a Arc<ResearchAgent>>,
     /// Multi-step research graph (plan 08); preferred over `research` when set
-    pub graph_researcher: Option<&'a mb_research::research_graph::ResearchGraphRunner>,
+    pub graph_researcher: Option<&'a Arc<mb_research::research_graph::ResearchGraphRunner>>,
     /// Finam MCP data client (analysis-only: candles/quotes for accounts
     /// without a Tinkoff SDK), wired when Finam credentials exist
     pub finam_data: Option<&'a mb_broker::finam_mcp::FinamMcpData>,

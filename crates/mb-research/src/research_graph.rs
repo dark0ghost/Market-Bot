@@ -12,7 +12,8 @@
 //! Every LLM/search response counts against the token budget; the run stops
 //! refining when the budget or the refinement cap is exhausted.
 
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context as _, Result};
 use async_trait::async_trait;
@@ -27,11 +28,13 @@ use langgraph::prelude::{
 };
 use serde_json::json;
 
+use crate::metrics::ResearchMetrics;
 use crate::research_report::{
     RESEARCH_REPORT_SCHEMA_VERSION, ResearchCatalyst, ResearchReport, ResearchSentiment,
     ResearchSource,
 };
 use crate::research_store_redis::RedisReportStore;
+use crate::retry::retry_async;
 use llm_pipeline::LlmProvider;
 use llm_pipeline::OllamaProvider;
 use mb_mcp::perplexica::PerplexicaSearcher;
@@ -54,11 +57,17 @@ pub trait WebSearcher: Send + Sync {
 /// Real Perplexica behind the [`WebSearcher`] port.
 pub struct PerplexicaWebSearcher {
     searcher: PerplexicaSearcher,
+    retry_attempts: u32,
+    retry_backoff_ms: u64,
 }
 
 impl PerplexicaWebSearcher {
-    pub fn new(searcher: PerplexicaSearcher) -> Self {
-        PerplexicaWebSearcher { searcher }
+    pub fn new(searcher: PerplexicaSearcher, retry_attempts: u32, retry_backoff_ms: u64) -> Self {
+        PerplexicaWebSearcher {
+            searcher,
+            retry_attempts: retry_attempts.max(1),
+            retry_backoff_ms,
+        }
     }
 }
 
@@ -66,7 +75,13 @@ impl PerplexicaWebSearcher {
 impl WebSearcher for PerplexicaWebSearcher {
     async fn search(&self, query: &str) -> Result<String> {
         // `PerplexicaSearcher::search` already returns formatted text.
-        self.searcher.search(query.to_string()).await
+        retry_async(
+            self.retry_attempts,
+            self.retry_backoff_ms,
+            "research search",
+            || self.searcher.search(query.to_string()),
+        )
+        .await
     }
 }
 
@@ -79,18 +94,33 @@ pub trait ReportSynthesizer: Send + Sync {
 /// Ollama behind the [`ReportSynthesizer`] port.
 pub struct OllamaSynthesizer {
     ollama: OllamaProvider,
+    retry_attempts: u32,
+    retry_backoff_ms: u64,
 }
 
 impl OllamaSynthesizer {
-    pub fn new(ollama: OllamaProvider) -> Self {
-        OllamaSynthesizer { ollama }
+    pub fn new(ollama: OllamaProvider, retry_attempts: u32, retry_backoff_ms: u64) -> Self {
+        OllamaSynthesizer {
+            ollama,
+            retry_attempts: retry_attempts.max(1),
+            retry_backoff_ms,
+        }
     }
 }
 
 #[async_trait]
 impl ReportSynthesizer for OllamaSynthesizer {
     async fn complete(&self, prompt: String) -> Result<String> {
-        Ok(self.ollama.send_message(prompt).await?.message.content)
+        retry_async(
+            self.retry_attempts,
+            self.retry_backoff_ms,
+            "research synthesis",
+            || {
+                let prompt = prompt.clone();
+                async move { Ok(self.ollama.send_message(prompt).await?.message.content) }
+            },
+        )
+        .await
     }
 }
 
@@ -565,24 +595,6 @@ impl ResearchGraph {
             .and_then(|v| v.as_str())
             .unwrap_or_default();
         if report_json.is_empty() {
-            eprintln!(
-                "DEBUG final: route={} refinements={} report={:?} keys={:?}",
-                final_state
-                    .get("route")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("?"),
-                final_state
-                    .get("refinements")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(-1),
-                final_state
-                    .get("report_json")
-                    .and_then(|v| v.as_str())
-                    .map(|s| &s[..s.len().min(40)]),
-                final_state
-                    .as_object()
-                    .map(|o| o.keys().cloned().collect::<Vec<_>>()),
-            );
             anyhow::bail!("research graph produced no report for {ticker}");
         }
         serde_json::from_str(report_json).context("research graph: parse report")
@@ -617,6 +629,9 @@ pub struct ResearchGraphRunner {
     graph: ResearchGraph,
     store: Option<Arc<RedisReportStore>>,
     tokens_per_day: i64,
+    metrics: Arc<ResearchMetrics>,
+    /// Tickers with a background refresh in progress (dedup, stage 2).
+    refresh_inflight: Mutex<HashSet<String>>,
 }
 
 impl ResearchGraphRunner {
@@ -626,14 +641,23 @@ impl ResearchGraphRunner {
         cfg: &crate::config::ResearchGraphConfig,
         perplexica: &crate::config::PerplexicaConfig,
         ollama: OllamaProvider,
+        metrics: Arc<ResearchMetrics>,
     ) -> Result<Self> {
         let searcher = PerplexicaSearcher::with_url(
             &perplexica.url,
             perplexica.chat_model.clone(),
             perplexica.embedding_model.clone(),
         );
-        let tools: Arc<dyn WebSearcher> = Arc::new(PerplexicaWebSearcher::new(searcher));
-        let synth: Arc<dyn ReportSynthesizer> = Arc::new(OllamaSynthesizer::new(ollama));
+        let tools: Arc<dyn WebSearcher> = Arc::new(PerplexicaWebSearcher::new(
+            searcher,
+            perplexica.retry_attempts,
+            perplexica.retry_backoff_ms,
+        ));
+        let synth: Arc<dyn ReportSynthesizer> = Arc::new(OllamaSynthesizer::new(
+            ollama,
+            perplexica.retry_attempts,
+            perplexica.retry_backoff_ms,
+        ));
         let limits = GraphLimits {
             max_refinements: cfg.max_refinements,
             token_budget: cfg.token_budget,
@@ -656,58 +680,126 @@ impl ResearchGraphRunner {
             graph,
             store: Some(store),
             tokens_per_day: cfg.tokens_per_day,
+            metrics,
+            refresh_inflight: Mutex::new(HashSet::new()),
         })
     }
 
-    /// Run the multi-step research for one ticker. Returns `None` when the
-    /// daily token budget is spent or the graph failed — the caller decides
-    /// without research, as with any missing report.
-    pub async fn research(&self, ticker: &str, company_name: &str) -> Option<ResearchReport> {
+    /// Run the multi-step research for one ticker.
+    ///
+    /// A fresh stored report short-circuits the graph. A stale one is served
+    /// immediately (stage 2) and refreshed in the background — the tick never
+    /// waits for Perplexica/Ollama. `None` means "decide without research":
+    /// the daily token budget is spent, or the graph failed.
+    pub async fn research(
+        self: &Arc<Self>,
+        ticker: &str,
+        company_name: &str,
+    ) -> Option<ResearchReport> {
         let store = self.store.as_ref()?;
+        let run_id = ResearchMetrics::new_run_id(ticker);
 
-        // A stored report inside the refresh window short-circuits the graph.
         if let Some(report) = store.load(ticker).await.unwrap_or(None) {
-            let fresh = store.is_stale(ticker).await != Some(true);
-            if fresh {
-                log::debug!("research graph: fresh stored report for {ticker}");
+            if store.is_stale(ticker).await != Some(true) {
+                log::debug!("{run_id}: fresh stored report for {ticker}");
                 return Some(report);
             }
+            let age = store.age(ticker).await.unwrap_or_default();
+            self.metrics
+                .record_stale_served(&run_id, ticker, age, store.refresh_after());
+            self.schedule_refresh(ticker, company_name, &run_id);
+            return Some(report);
         }
+
+        self.run_now(run_id, ticker, company_name).await
+    }
+
+    /// One blocking graph run with the daily token gate.
+    async fn run_now(
+        &self,
+        run_id: String,
+        ticker: &str,
+        company_name: &str,
+    ) -> Option<ResearchReport> {
+        let store = self.store.as_ref()?;
 
         // Daily budget gate (plan 08 question 3): over budget → no research.
         match store.tokens_today(ticker).await {
             Ok(spent) if spent >= self.tokens_per_day => {
                 log::info!(
-                    "research graph: {ticker} hit the daily token budget ({spent}/{}), deciding without research",
+                    "{run_id}: {ticker} hit the daily token budget ({spent}/{}), deciding without research",
                     self.tokens_per_day
                 );
                 return None;
             }
             Ok(_) => {}
-            Err(e) => log::warn!("research graph: token gate unavailable: {e}"),
+            Err(e) => log::warn!("{run_id}: token gate unavailable: {e}"),
         }
 
-        let report = match self
+        log::info!("{run_id}: research graph start for {ticker} ({company_name})");
+        let mut report = match self
             .graph
             .run(ticker, company_name, &RunnableConfig::new())
             .await
         {
             Ok(r) => r,
             Err(e) => {
-                log::warn!("research graph failed for {ticker}: {e}");
+                log::warn!("{run_id}: research graph failed for {ticker}: {e}");
+                self.metrics.record_run(&run_id, ticker, true);
                 return None;
             }
         };
+        let empty = report.prompt_text().trim().is_empty();
+        report.ext["research"] = serde_json::json!({ "run_id": run_id });
         if let Some(store) = &self.store {
             if let Err(e) = store.save(&report).await {
-                log::warn!("research graph: report for {ticker} not stored: {e}");
+                log::warn!("{run_id}: report for {ticker} not stored: {e}");
             }
             let used = report.ext["graph"]["tokens_used"].as_i64().unwrap_or(0);
             if let Err(e) = store.add_tokens(ticker, used).await {
-                log::warn!("research graph: token accounting failed: {e}");
+                log::warn!("{run_id}: token accounting failed: {e}");
             }
         }
+        self.metrics.record_run(&run_id, ticker, empty);
         Some(report)
+    }
+
+    /// Queue a background graph run for a stale report; one per ticker.
+    fn schedule_refresh(self: &Arc<Self>, ticker: &str, company_name: &str, run_id: &str) {
+        let key = mb_core::bare_ticker(ticker).to_lowercase();
+        {
+            let Ok(mut inflight) = self.refresh_inflight.lock() else {
+                return;
+            };
+            if !inflight.insert(key.clone()) {
+                log::debug!("{run_id}: graph refresh already in flight for {ticker}");
+                return;
+            }
+        }
+
+        let this = Arc::clone(self);
+        let ticker_owned = ticker.to_string();
+        let company_owned = company_name.to_string();
+        let refresh_id = format!("{run_id}-refresh");
+        tokio::spawn(async move {
+            log::info!("{refresh_id}: background graph refresh started for {ticker_owned}");
+            match this
+                .run_now(refresh_id.clone(), &ticker_owned, &company_owned)
+                .await
+            {
+                Some(_) => {
+                    log::info!("{refresh_id}: background graph refresh done for {ticker_owned}")
+                }
+                None => this.metrics.record_refresh_failure(
+                    &refresh_id,
+                    &ticker_owned,
+                    &anyhow::anyhow!("graph produced no report (budget spent or sources down)"),
+                ),
+            }
+            if let Ok(mut inflight) = this.refresh_inflight.lock() {
+                inflight.remove(&key);
+            }
+        });
     }
 }
 

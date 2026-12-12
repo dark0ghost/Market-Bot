@@ -5,14 +5,16 @@
 //! FinBERT news signal. Results are cached per ticker so a tick that repeats
 //! within the TTL costs nothing.
 
-use std::collections::HashMap;
-use std::sync::Mutex;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
 use crate::config::PerplexicaConfig;
+use crate::metrics::ResearchMetrics;
 use crate::research_report::{ResearchReport, ResearchStore};
+use crate::retry::retry_async;
 use mb_mcp::perplexica::PerplexicaSearcher;
 use mb_mcp::perplexica_mcp::PerplexicaMcpClient;
 
@@ -30,6 +32,14 @@ pub struct ResearchAgent {
     /// a stale in-memory cache falls back to the stored file. From stage 1
     /// the research service writes the same files.
     store: Option<ResearchStore>,
+    /// Attempts per source call (from `[perplexica].retry_attempts`).
+    retry_attempts: u32,
+    /// First retry backoff, doubling on each retry.
+    retry_backoff_ms: u64,
+    /// Shared counters: empty-report share, stale serves, refresh failures.
+    metrics: Arc<ResearchMetrics>,
+    /// Tickers with a background refresh in progress (dedup, stage 2).
+    refresh_inflight: Mutex<HashSet<String>>,
 }
 
 impl ResearchAgent {
@@ -44,7 +54,17 @@ impl ResearchAgent {
             ttl: Duration::from_secs(config.ttl_minutes * 60),
             cache: Mutex::new(HashMap::new()),
             store: None,
+            retry_attempts: config.retry_attempts.max(1),
+            retry_backoff_ms: config.retry_backoff_ms,
+            metrics: Arc::new(ResearchMetrics::default()),
+            refresh_inflight: Mutex::new(HashSet::new()),
         }
+    }
+
+    /// Share one metrics registry with the rest of the research pipeline.
+    pub fn with_metrics(mut self, metrics: Arc<ResearchMetrics>) -> Self {
+        self.metrics = metrics;
+        self
     }
 
     /// Attach the report storage: fresh reports are persisted, and a ticker
@@ -78,56 +98,140 @@ impl ResearchAgent {
     ///
     /// Returns `None` when every lookup failed — the caller then decides
     /// without research rather than not deciding at all.
-    pub async fn research(&self, ticker: &str, company_name: &str) -> Option<ResearchReport> {
+    ///
+    /// Stage 2: a stored report past the refresh threshold is served
+    /// immediately and refreshed in the background, so research never blocks
+    /// the trading tick on a cold source.
+    pub async fn research(
+        self: &Arc<Self>,
+        ticker: &str,
+        company_name: &str,
+    ) -> Option<ResearchReport> {
+        let run_id = ResearchMetrics::new_run_id(ticker);
+
         if let Some(hit) = self.cached(ticker) {
-            log::debug!("Perplexica: cache hit for {}", ticker);
+            log::debug!("{run_id}: cache hit for {}", ticker);
             return Some(hit);
         }
 
         // Stage 0 storage: a stored report within max_age serves while the
-        // in-memory cache is cold.
+        // in-memory cache is cold. Stale reports are served as-is and queued
+        // for a background refresh.
         if let Some(store) = &self.store
             && let Ok(Some(report)) = store.load(ticker)
         {
-            log::debug!("Perplexica: serving stored report for {}", ticker);
+            if store.is_stale(ticker) == Some(true) {
+                let age = store.age(ticker).unwrap_or_default();
+                self.metrics
+                    .record_stale_served(&run_id, ticker, age, store.refresh_after());
+                self.schedule_refresh(ticker, company_name, &run_id);
+            } else {
+                log::debug!("{run_id}: serving stored report for {}", ticker);
+            }
             self.store_cache(ticker, report.clone());
             return Some(report);
         }
 
-        log::debug!("Perplexica: researching {} ({})", ticker, company_name);
+        self.fetch_report(&run_id, ticker, company_name).await
+    }
+
+    /// Run the three lookups (with retries), merge, store and count the run.
+    async fn fetch_report(
+        &self,
+        run_id: &str,
+        ticker: &str,
+        company_name: &str,
+    ) -> Option<ResearchReport> {
+        log::info!(
+            "{run_id}: research start {ticker} ({company_name}) via {}",
+            if self.mcp.is_some() { "mcp" } else { "rest" }
+        );
+        let attempts = self.retry_attempts;
+        let backoff = self.retry_backoff_ms;
         let (company, news, ratings) = match &self.mcp {
             Some(mcp) => {
                 tokio::join!(
-                    mcp.search_company_info(ticker, company_name),
-                    mcp.search_latest_news(ticker),
-                    mcp.search_analyst_ratings(ticker, company_name),
+                    retry_async(attempts, backoff, "research company info", || mcp
+                        .search_company_info(ticker, company_name)),
+                    retry_async(attempts, backoff, "research latest news", || mcp
+                        .search_latest_news(ticker)),
+                    retry_async(attempts, backoff, "research analyst ratings", || mcp
+                        .search_analyst_ratings(ticker, company_name)),
                 )
             }
             None => {
+                let searcher = &self.searcher;
                 tokio::join!(
-                    self.searcher
-                        .search_company_info(ticker.to_string(), company_name.to_string()),
-                    self.searcher.search_latest_news(ticker.to_string()),
-                    self.searcher
-                        .search_analyst_ratings(ticker.to_string(), company_name.to_string()),
+                    retry_async(attempts, backoff, "research company info", || searcher
+                        .search_company_info(ticker.to_string(), company_name.to_string())),
+                    retry_async(attempts, backoff, "research latest news", || searcher
+                        .search_latest_news(ticker.to_string())),
+                    retry_async(attempts, backoff, "research analyst ratings", || searcher
+                        .search_analyst_ratings(
+                            ticker.to_string(),
+                            company_name.to_string()
+                        )),
                 )
             }
         };
 
         let responded = self.responded_labels(&[&company, &news, &ratings]);
-        let merged = merge(vec![
+        let Some(merged) = merge(vec![
             ("company info", company),
             ("latest news", news),
             ("analyst ratings", ratings),
-        ])?;
-        let report = ResearchReport::from_legacy_text(ticker, &merged, &responded);
+        ]) else {
+            self.metrics.record_run(run_id, ticker, true);
+            return None;
+        };
+
+        let mut report = ResearchReport::from_legacy_text(ticker, &merged, &responded);
+        report.ext = serde_json::json!({ "research": { "run_id": run_id } });
         if let Some(store) = &self.store
             && let Err(e) = store.save(&report)
         {
-            log::warn!("Perplexica: report for {ticker} not stored: {e}");
+            log::warn!("{run_id}: report for {ticker} not stored: {e}");
         }
         self.store_cache(ticker, report.clone());
+        self.metrics.record_run(run_id, ticker, false);
         Some(report)
+    }
+
+    /// Queue a background refresh for a stale report. One refresh per ticker
+    /// at a time: a slow source must not pile up tasks across ticks.
+    fn schedule_refresh(self: &Arc<Self>, ticker: &str, company_name: &str, run_id: &str) {
+        let key = mb_core::bare_ticker(ticker).to_lowercase();
+        {
+            let Ok(mut inflight) = self.refresh_inflight.lock() else {
+                return;
+            };
+            if !inflight.insert(key.clone()) {
+                log::debug!("{run_id}: refresh already in flight for {ticker}");
+                return;
+            }
+        }
+
+        let this = Arc::clone(self);
+        let ticker_owned = ticker.to_string();
+        let company_owned = company_name.to_string();
+        let refresh_id = format!("{run_id}-refresh");
+        tokio::spawn(async move {
+            log::info!("{refresh_id}: background refresh started for {ticker_owned}");
+            match this
+                .fetch_report(&refresh_id, &ticker_owned, &company_owned)
+                .await
+            {
+                Some(_) => log::info!("{refresh_id}: background refresh done for {ticker_owned}"),
+                None => this.metrics.record_refresh_failure(
+                    &refresh_id,
+                    &ticker_owned,
+                    &anyhow::anyhow!("all sources failed"),
+                ),
+            }
+            if let Ok(mut inflight) = this.refresh_inflight.lock() {
+                inflight.remove(&key);
+            }
+        });
     }
 
     /// Which of the three lookups came back non-empty (spec: "which sources
@@ -194,6 +298,8 @@ mod tests {
             use_mcp: false,
             research_dir: None,
             report_max_age_minutes: 24 * 60,
+            retry_attempts: 2,
+            retry_backoff_ms: 1,
         }
     }
 
@@ -295,6 +401,23 @@ mod tests {
             &Ok("   ".to_string()), // blank counts as missing
         ]);
         assert_eq!(labels, vec!["company_info".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn stale_stored_report_serves_immediately_and_refreshes() {
+        let dir = std::env::temp_dir().join(format!("research_stale_{}", std::process::id()));
+        let store = ResearchStore::new(&dir, Duration::from_secs(60), Duration::from_secs(3600));
+        let mut old = legacy("SBER", "old context");
+        old.generated_at = chrono::Utc::now() - chrono::Duration::minutes(5);
+        store.save(&old).expect("seed stale report");
+
+        let agent = Arc::new(ResearchAgent::new(&config(15)).with_store(store));
+        let report = agent
+            .research("SBER", "Sberbank")
+            .await
+            .expect("stale report must be served without waiting");
+        assert_eq!(report.text, "old context");
+        assert_eq!(agent.metrics.snapshot().stale_served, 1);
     }
 
     #[test]

@@ -188,6 +188,8 @@ async fn main() -> Result<()> {
         (Arc::new(NewsLlmService::new(ollama.clone())), None)
     };
 
+    // One metrics registry shared by the legacy agent and the graph runner.
+    let research_metrics = Arc::new(mb_research::ResearchMetrics::new());
     let research_agent: Option<Arc<ResearchAgent>> = match (&config.perplexica, use_perplexica) {
         (Some(cfg), true) => {
             log::info!(
@@ -214,7 +216,7 @@ async fn main() -> Result<()> {
                 }
                 None => agent,
             };
-            Some(Arc::new(agent))
+            Some(Arc::new(agent.with_metrics(research_metrics.clone())))
         }
         (None, true) => {
             log::warn!("use_perplexica is set but no [perplexica] config section - skipping");
@@ -315,6 +317,7 @@ async fn main() -> Result<()> {
                     cfg,
                     perplexica_cfg,
                     ollama.clone(),
+                    research_metrics.clone(),
                 )
                 .await
                 {
@@ -483,9 +486,9 @@ async fn main() -> Result<()> {
         fundamental_data: &fundamental_data,
         ollama: &ollama,
         model_name: &model_name,
-        research: research_agent.as_deref(),
+        research: research_agent.as_ref(),
         finbert: finbert_inference.clone(),
-        graph_researcher: graph_researcher.as_deref(),
+        graph_researcher: graph_researcher.as_ref(),
         finam_data: finam_data.as_deref(),
         tinvest_data: tinvest_data.as_deref(),
         llm_configured: config.llm_config.is_some(),
@@ -633,6 +636,15 @@ async fn main() -> Result<()> {
     for task in grid_tasks {
         let _ = task.await;
     }
+    let research = research_metrics.snapshot();
+    log::info!(
+        "Research stats: {} runs, {} empty ({:.0}%), {} stale served, {} refresh failures",
+        research.runs,
+        research.empty,
+        research.empty_share() * 100.0,
+        research.stale_served,
+        research.refresh_failures
+    );
     log::info!("Shutdown.");
     Ok(())
 }

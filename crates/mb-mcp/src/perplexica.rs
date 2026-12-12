@@ -43,6 +43,20 @@ pub struct PerplexicaConfig {
     /// Beyond this age a stored report counts as absent (minutes).
     #[serde(default = "default_report_max_age_minutes")]
     pub report_max_age_minutes: u64,
+    /// Attempts per source call before it counts as failed (1 = no retries).
+    #[serde(default = "default_retry_attempts")]
+    pub retry_attempts: u32,
+    /// First retry backoff in milliseconds; doubles on every next attempt.
+    #[serde(default = "default_retry_backoff_ms")]
+    pub retry_backoff_ms: u64,
+}
+
+fn default_retry_attempts() -> u32 {
+    3
+}
+
+fn default_retry_backoff_ms() -> u64 {
+    500
 }
 
 fn default_report_max_age_minutes() -> u64 {
