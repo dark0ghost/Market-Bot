@@ -170,8 +170,39 @@ async fn run_regression(
     Ok(())
 }
 
+/// `--help` text: every flag the binary understands, in one place.
+const USAGE: &str = "\
+trader-bot — торговый бот Market-Bot
+
+Использование: trader-bot [ОПЦИИ]
+
+Опции:
+  --config <path>              конфиг (по умолчанию trader-bot/config/account.json,
+                               также читается CONFIG_PATH)
+  --replay <candles.csv>       офлайн-бэктест по CSV со свечами, без брокеров
+  --export-candles <out.csv>   выгрузить свечи первого инструмента и выйти
+  --export-decisions <out.jsonl>  память решений аккаунтов в датасет (JSONL)
+  --regression <dataset.jsonl> регрессионный прогон текущего агента по датасету
+  --regression-json <path>     сохранить отчёт регрессии в JSON
+  -h, --help                   эта справка
+  -V, --version                версия
+
+Переменные окружения:
+  CONFIG_PATH, RUST_LOG, LOG_FILE, LOG_WEBHOOK, DASHBOARD_TOKEN
+";
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Arguments that must work without config, logging or brokers.
+    if env::args().any(|a| a == "--help" || a == "-h") {
+        print!("{USAGE}");
+        return Ok(());
+    }
+    if env::args().any(|a| a == "--version" || a == "-V") {
+        println!("trader-bot {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+
     // ── 0. Logger ─────────────────────────────────────────────────────
     let log_webhook = env::var("LOG_WEBHOOK").ok();
     let log_file = env::var("LOG_FILE").ok();
