@@ -8,8 +8,9 @@
 FROM rust:1-slim-bookworm AS builder
 WORKDIR /build
 # pkg-config/libssl-dev: reqwest's default TLS backend links OpenSSL.
+# g++: some transitive build scripts compile C++ (cc-rs looks for `c++`).
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends pkg-config libssl-dev \
+    && apt-get install -y --no-install-recommends pkg-config libssl-dev g++ \
     && rm -rf /var/lib/apt/lists/*
 
 COPY Cargo.toml Cargo.lock ./
