@@ -7,7 +7,7 @@ use mb_core::{
 use mb_decision::agent::{self, Action};
 use std::sync::Arc;
 
-use crate::runtime::order_sizing::calc_order_quantity;
+use crate::order_sizing::calc_order_quantity;
 
 /// An accepted main order.
 ///

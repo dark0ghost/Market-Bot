@@ -81,6 +81,12 @@
 - **`Dockerfile` + сервис `bot` в `docker-compose.yml`**: multi-stage сборка
   `trader-bot`, конфиг/модель/данные монтируются томами, `stop_grace_period: 30s`.
 
+#### Четвёртая волна: `mb-runtime`
+- `crates/mb-runtime` — `account_runner`, `broker_setup`, `decision_map`,
+  `order_execution`, `order_sizing`, `strategy_setup` (~1800 строк). В
+  `trader-bot` остались `main.rs` (аргументы, логирование, процессный цикл),
+  `logging` и `error`; из зависимостей убраны `t-invest-sdk` и `prost-types`.
+
 #### План 08: чекпоинты без SQLite (безопасность зависимостей)
 - `langgraph` 0.2.5 с feature `sqlite` притягивает `sqlx` 0.8 →
   bundled `libsqlite3-sys` 0.30 (RUSTSEC-2026-0459) и `rsa` 0.9

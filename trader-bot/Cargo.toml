@@ -22,7 +22,6 @@ name = "trader-bot"
 path = "src/main.rs"
 
 [dependencies]
-t-invest-sdk = "0.18.0"
 tokio = { workspace = true, features = ["full"] }
 anyhow = { workspace = true }
 thiserror = "2.0"
@@ -30,7 +29,6 @@ serde_json = { workspace = true }
 reqwest = { workspace = true, features = ["json"] }
 chrono = { version = "0.4.38", features = ["serde"] }
 log = { version = "0.4.22", features = ["std"] }
-prost-types = "0.14.3"
 
 # ─── Workspace crates ──────────────────────────────────────────────────
 llm-pipeline = { workspace = true }
@@ -46,6 +44,7 @@ mb-config = { workspace = true }
 mb-strategy = { workspace = true }
 mb-api = { workspace = true }
 mb-backtest = { workspace = true }
+mb-runtime = { workspace = true }
 
 [dev-dependencies]
 # `start_paused` lets the TWAP/VWAP tests skip their sleeps instead of waiting.

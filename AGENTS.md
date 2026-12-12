@@ -60,11 +60,11 @@ ai-trade-bot/
 │   ├── mb-config/               # Config schema: accounts, instruments, strategies, risk
 │   ├── mb-strategy/             # Grid, interval, momentum, mean reversion, multi, AI
 │   ├── mb-api/                  # Axum dashboard + analysis feed
-│   └── mb-backtest/             # Offline candle replay (no-lookahead broker)
+│   ├── mb-backtest/             # Offline candle replay (no-lookahead broker)
+│   └── mb-runtime/              # Account loop, broker/strategy setup, order execution
 ├── trader-bot/                  # Rust - bot binary and runtime wiring
 │   ├── src/
-│   │   ├── main.rs              # Entry point, wires everything
-│   │   ├── runtime/             # Account runner, broker setup, order sizing
+│   │   ├── main.rs              # Entry point: args, logging, process loop
 │   │   ├── logging/             # Polymorphic logging infrastructure
 │   │   └── error.rs             # BotError (root re-exports live in lib.rs)
 │   └── config/account.json

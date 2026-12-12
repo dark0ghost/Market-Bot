@@ -1805,6 +1805,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "mb-runtime"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "llm-pipeline",
+ "log",
+ "mb-analysis",
+ "mb-api",
+ "mb-backtest",
+ "mb-broker",
+ "mb-config",
+ "mb-core",
+ "mb-decision",
+ "mb-execution",
+ "mb-ml",
+ "mb-research",
+ "mb-strategy",
+ "prost-types",
+ "t-invest-sdk",
+ "tokio",
+]
+
+[[package]]
 name = "mb-strategy"
 version = "0.3.0"
 dependencies = [
@@ -3580,11 +3604,10 @@ dependencies = [
  "mb-mcp",
  "mb-ml",
  "mb-research",
+ "mb-runtime",
  "mb-strategy",
- "prost-types",
  "reqwest 0.12.28",
  "serde_json",
- "t-invest-sdk",
  "thiserror",
  "tokio",
 ]

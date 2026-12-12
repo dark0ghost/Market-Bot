@@ -17,7 +17,7 @@ use mb_config::{StrategyType, TradingConfig};
 use mb_decision::agent::{OllamaQuery, ResearchAgent, TradingAgent};
 use mb_ml::nlp::FinBertInference;
 
-mod runtime;
+use mb_runtime as runtime;
 
 use mb_execution::PositionTracker;
 use runtime::account_runner::{

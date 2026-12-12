@@ -85,7 +85,7 @@ pub async fn replay(cfg: &mb_config::TradingConfig, csv: &str) -> anyhow::Result
     let account = cfg
         .accounts
         .iter()
-        .find(|a| crate::runtime::account_runner::rule_strategy_kind(a).is_some())
+        .find(|a| crate::account_runner::rule_strategy_kind(a).is_some())
         .ok_or_else(|| {
             anyhow::anyhow!("--replay needs an interval/momentum/mean_reversion/multi account")
         })?;

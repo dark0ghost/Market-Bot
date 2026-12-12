@@ -1,0 +1,32 @@
+[package]
+name = "mb-runtime"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+description = "Runtime wiring: per-account trading loop, broker/strategy setup, order execution and sizing"
+license.workspace = true
+publish = false
+
+[dependencies]
+mb-core = { workspace = true }
+mb-analysis = { workspace = true }
+mb-broker = { workspace = true }
+mb-research = { workspace = true }
+mb-decision = { workspace = true }
+mb-execution = { workspace = true }
+mb-config = { workspace = true }
+mb-strategy = { workspace = true }
+mb-api = { workspace = true }
+mb-backtest = { workspace = true }
+mb-ml = { workspace = true }
+llm-pipeline = { workspace = true }
+t-invest-sdk = "0.18.0"
+tokio = { workspace = true, features = ["full"] }
+anyhow = { workspace = true }
+chrono = { version = "0.4.38", features = ["serde"] }
+log = "0.4.22"
+prost-types = "0.14.3"
+
+[lib]
+name = "mb_runtime"
+path = "src/lib.rs"
