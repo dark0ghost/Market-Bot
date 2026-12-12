@@ -82,6 +82,9 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
     <div class="card"><div class="label">Trading</div><div class="value" id="trading-state">-</div></div>
     <div class="card"><div class="label">Total value</div><div class="value" id="total-value">-</div></div>
     <div class="card"><div class="label">Total PnL</div><div class="value" id="total-pnl">-</div></div>
+    <div class="card"><div class="label">Research runs</div><div class="value" id="research-runs">-</div></div>
+    <div class="card"><div class="label">Empty reports</div><div class="value" id="research-empty">-</div></div>
+    <div class="card"><div class="label">Refresh failures</div><div class="value" id="research-refresh">-</div></div>
   </div>
   <div class="sub" id="unavailable"></div>
 
@@ -123,7 +126,7 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
 
   async function refresh() {
     try {
-      const [status, brokers, strategies, portfolio, positions, orders, decisions, analysis] = await Promise.all([
+      const [status, brokers, strategies, portfolio, positions, orders, decisions, analysis, research] = await Promise.all([
         fetch('/api/status', auth).then(r => r.json()),
         fetch('/api/brokers', auth).then(r => r.json()),
         fetch('/api/strategies', auth).then(r => r.json()),
@@ -132,6 +135,7 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
         fetch('/api/orders', auth).then(r => r.json()),
         fetch('/api/decisions', auth).then(r => r.json()),
         fetch('/api/analysis', auth).then(r => r.json()),
+        fetch('/api/research/metrics', auth).then(r => r.json()),
       ]);
 
       $('version').textContent = status.version;
@@ -145,6 +149,20 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
       ts.textContent = status.trading_paused ? 'PAUSED' : 'ACTIVE';
       $('btn-pause').disabled = status.trading_paused;
       $('btn-resume').disabled = !status.trading_paused;
+
+      // Research counters: "off" when Perplexica is disabled, warn on the
+      // same thresholds the logger alerts on.
+      if (!research.enabled) {
+        for (const id of ['research-runs', 'research-empty', 'research-refresh']) $(id).textContent = 'off';
+      } else {
+        $('research-runs').textContent = research.runs + (research.stale_served ? ` (${research.stale_served} stale)` : '');
+        const empty = $('research-empty');
+        empty.textContent = (research.empty_share * 100).toFixed(0) + '% (' + research.empty + '/' + research.runs + ')';
+        empty.className = 'value ' + (research.empty_share > research.empty_share_alert ? 'warn' : 'ok');
+        const refresh = $('research-refresh');
+        refresh.textContent = research.refresh_failures;
+        refresh.className = 'value ' + (research.refresh_failures > 0 ? 'warn' : 'ok');
+      }
 
       $('brokers').innerHTML = brokers.map(b =>
         `<tr><td>${b.name}</td><td>${b.kind}</td><td>${b.account_id}</td></tr>`).join('');
@@ -230,6 +248,47 @@ pub async fn status(State(state): State<Arc<AppState>>) -> Json<StatusResponse> 
         brokers,
         strategies: state.strategies.list_names(),
     })
+}
+
+/// Research pipeline counters (plan 08): the same numbers the bot logs at
+/// shutdown, exposed for probes/dashboards instead of log parsing.
+#[derive(Serialize, Debug, Clone, Copy, PartialEq)]
+pub struct ResearchMetricsView {
+    /// Whether research is configured for this run.
+    enabled: bool,
+    runs: u64,
+    empty: u64,
+    empty_share: f64,
+    stale_served: u64,
+    refresh_failures: u64,
+    /// WARN thresholds used by the bot's logger, so an alert rule matches.
+    empty_share_alert: f64,
+    empty_alert_min_runs: u64,
+}
+
+impl ResearchMetricsView {
+    fn from_metrics(metrics: Option<&mb_research::ResearchMetrics>) -> Self {
+        let snapshot = metrics.map(|m| m.snapshot());
+        Self {
+            enabled: metrics.is_some(),
+            runs: snapshot.map(|s| s.runs).unwrap_or(0),
+            empty: snapshot.map(|s| s.empty).unwrap_or(0),
+            empty_share: snapshot.map(|s| s.empty_share()).unwrap_or(0.0),
+            stale_served: snapshot.map(|s| s.stale_served).unwrap_or(0),
+            refresh_failures: snapshot.map(|s| s.refresh_failures).unwrap_or(0),
+            empty_share_alert: mb_research::metrics::EMPTY_SHARE_ALERT,
+            empty_alert_min_runs: mb_research::metrics::EMPTY_ALERT_MIN_RUNS,
+        }
+    }
+}
+
+/// `GET /api/research/metrics` — runs, empty-report share, stale serves and
+/// failed background refreshes. Cached reports are never included: only
+/// counters, so the payload stays cheap to poll.
+pub async fn research_metrics(State(state): State<Arc<AppState>>) -> Json<ResearchMetricsView> {
+    Json(ResearchMetricsView::from_metrics(
+        state.research_metrics.as_deref(),
+    ))
 }
 
 /// Sum over the accounts that answered.
@@ -510,6 +569,45 @@ mod tests {
             total_pnl: pnl,
             total_value: value,
         }
+    }
+
+    #[test]
+    fn research_metrics_view_says_disabled_when_absent() {
+        let view = ResearchMetricsView::from_metrics(None);
+        assert!(!view.enabled);
+        assert_eq!(view.runs, 0);
+        assert_eq!(view.empty_share, 0.0);
+        // Thresholds are still reported, so a probe can alert on them.
+        assert_eq!(
+            view.empty_share_alert,
+            mb_research::metrics::EMPTY_SHARE_ALERT
+        );
+    }
+
+    #[test]
+    fn research_metrics_view_maps_the_snapshot() {
+        let metrics = mb_research::ResearchMetrics::new();
+        metrics.record_run("r1", "SBER", false);
+        metrics.record_run("r2", "SBER", true);
+        metrics.record_stale_served(
+            "r2",
+            "SBER",
+            std::time::Duration::from_secs(120),
+            std::time::Duration::from_secs(60),
+        );
+        metrics.record_refresh_failure("r2", "SBER", &anyhow::anyhow!("redis down"));
+
+        let view = ResearchMetricsView::from_metrics(Some(&metrics));
+        assert!(view.enabled);
+        assert_eq!(view.runs, 2);
+        assert_eq!(view.empty, 1);
+        assert!((view.empty_share - 0.5).abs() < 1e-9);
+        assert_eq!(view.stale_served, 1);
+        assert_eq!(view.refresh_failures, 1);
+        assert_eq!(
+            view.empty_alert_min_runs,
+            mb_research::metrics::EMPTY_ALERT_MIN_RUNS
+        );
     }
 
     #[test]

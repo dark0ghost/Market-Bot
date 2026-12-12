@@ -27,10 +27,19 @@ pub struct AppState {
     pub analysis: Arc<AnalysisFeed>,
     /// Working mode ("sandbox" / "production") as configured.
     pub mode: String,
+    /// Research pipeline counters (plan 08 observability); `None` when
+    /// Perplexica is off, so the endpoint can say "disabled" instead of "zero".
+    pub research_metrics: Option<Arc<mb_research::ResearchMetrics>>,
 }
 
 /// Start the embedded Web dashboard.
 pub async fn start_dashboard(state: Arc<AppState>, host: &str, port: u16) -> anyhow::Result<()> {
+    serve_dashboard(router(state), host, port).await
+}
+
+/// Dashboard router: routes plus the optional bearer-token middleware.
+/// Shared by [`start_dashboard`] and HTTP-level tests.
+pub fn router(state: Arc<AppState>) -> Router {
     let app = Router::new()
         .route("/", get(routes::dashboard::index))
         .route("/api/status", get(routes::dashboard::status))
@@ -39,6 +48,10 @@ pub async fn start_dashboard(state: Arc<AppState>, host: &str, port: u16) -> any
         .route("/api/orders", get(routes::dashboard::orders))
         .route("/api/decisions", get(routes::dashboard::decisions))
         .route("/api/analysis", get(routes::dashboard::analysis))
+        .route(
+            "/api/research/metrics",
+            get(routes::dashboard::research_metrics),
+        )
         .route("/api/strategies", get(routes::dashboard::strategies_list))
         .route("/api/brokers", get(routes::dashboard::brokers_list))
         .route("/api/health", get(health))
@@ -64,13 +77,7 @@ pub async fn start_dashboard(state: Arc<AppState>, host: &str, port: u16) -> any
         .ok()
         .filter(|t| !t.is_empty())
         .map(Into::into);
-    if token.is_none() && host != "127.0.0.1" && host != "localhost" {
-        log::warn!(
-            "Dashboard on {} without DASHBOARD_TOKEN: API is open to the network",
-            host
-        );
-    }
-    let app = app.layer(axum::middleware::from_fn(
+    app.layer(axum::middleware::from_fn(
         move |req: Request, next: Next| {
             let token = token.clone();
             async move {
@@ -85,10 +92,19 @@ pub async fn start_dashboard(state: Arc<AppState>, host: &str, port: u16) -> any
                 }
             }
         },
-    ));
+    ))
+}
 
-    let addr = format!("{}:{}", host, port);
-    log::info!("Dashboard starting on http://{}", addr);
+/// Bind and serve the dashboard router until the process stops.
+async fn serve_dashboard(app: Router, host: &str, port: u16) -> anyhow::Result<()> {
+    let addr = format!("{host}:{port}");
+    let token_missing = std::env::var("DASHBOARD_TOKEN")
+        .map(|t| t.is_empty())
+        .unwrap_or(true);
+    if token_missing && host != "127.0.0.1" && host != "localhost" {
+        log::warn!("Dashboard on {addr} without DASHBOARD_TOKEN: API is open to the network");
+    }
+    log::info!("Dashboard starting on http://{addr}");
 
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     axum::serve(listener, app).await?;
@@ -159,6 +175,67 @@ pub fn is_paused(flag: &Arc<AtomicBool>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    fn test_state(metrics: Option<Arc<mb_research::ResearchMetrics>>) -> Arc<AppState> {
+        Arc::new(AppState {
+            brokers: Vec::new(),
+            strategies: StrategyRegistry::new(),
+            trading_paused: Arc::new(AtomicBool::new(false)),
+            started_at: std::time::Instant::now(),
+            decisions: Vec::new(),
+            analysis: AnalysisFeed::new(),
+            mode: "sandbox".to_string(),
+            research_metrics: metrics,
+        })
+    }
+
+    /// GET with the token when the environment sets one, so the test does not
+    /// depend on how the suite is launched.
+    async fn get_json(app: Router, uri: &str) -> (StatusCode, serde_json::Value) {
+        let mut request = Request::builder().uri(uri);
+        if let Ok(token) = std::env::var("DASHBOARD_TOKEN")
+            && !token.is_empty()
+        {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let response = app
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .expect("router answers");
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .expect("body");
+        (status, serde_json::from_slice(&body).expect("JSON body"))
+    }
+
+    #[tokio::test]
+    async fn research_metrics_endpoint_serves_counters() {
+        let metrics = Arc::new(mb_research::ResearchMetrics::new());
+        metrics.record_run("r1", "SBER", false);
+        metrics.record_run("r2", "SBER", true);
+
+        let (status, json) =
+            get_json(router(test_state(Some(metrics))), "/api/research/metrics").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["enabled"], true);
+        assert_eq!(json["runs"], 2);
+        assert_eq!(json["empty"], 1);
+        assert!((json["empty_share"].as_f64().unwrap() - 0.5).abs() < 1e-9);
+        assert!(json["empty_share_alert"].as_f64().unwrap() > 0.0);
+    }
+
+    #[tokio::test]
+    async fn research_metrics_endpoint_reports_disabled() {
+        let (status, json) = get_json(router(test_state(None)), "/api/research/metrics").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["enabled"], false);
+        assert_eq!(json["runs"], 0);
+        assert_eq!(json["refresh_failures"], 0);
+    }
 
     fn headers(pairs: &[(header::HeaderName, &str)]) -> HeaderMap {
         let mut h = HeaderMap::new();

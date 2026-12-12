@@ -1662,10 +1662,12 @@ dependencies = [
  "mb-analysis",
  "mb-core",
  "mb-decision",
+ "mb-research",
  "mb-strategy",
  "serde",
  "serde_json",
  "tokio",
+ "tower",
 ]
 
 [[package]]

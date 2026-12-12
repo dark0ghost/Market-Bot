@@ -578,6 +578,7 @@ async fn main() -> Result<()> {
             decisions,
             analysis: analysis_feed.clone(),
             mode: format!("{:?}", config.mode).to_lowercase(),
+            research_metrics: Some(research_metrics.clone()),
         });
         let port = dash.port;
         let host = dash.host.clone();
