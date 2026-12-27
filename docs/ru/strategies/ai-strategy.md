@@ -49,6 +49,8 @@ AI стратегия использует LLM (Ollama/fin-expert) и rule-based
 | `force_regime` | string? | null | Принудительный рыночный режим |
 | `memory_path` | string? | null | Путь к JSON-файлу памяти решений |
 
+> `ai_config` относится только к стратегии `ai`. Остальные стратегии (`grid`, `interval`, `momentum`, `mean_reversion`, `multi`) решают по цене и не запрашивают новости, фундаментал и research; `use_llm: true`, `use_perplexica: true` или `decision_mode: "supervisor"` у такой стратегии — ошибка при загрузке конфига.
+
 ## Входные данные тех. анализа
 
 - **RSI** - уровни перекупленности/перепроданности

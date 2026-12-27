@@ -6,6 +6,46 @@
 
 ### Изменено
 
+#### `use_llm` по умолчанию — `false`
+- Умолчание `ai_config.use_llm` было `true` в коде и `false` в документации
+  (ru/en). Теперь код соответствует документации и правилу тика «LLM only when
+  opted in»: LLM включается только явным `"use_llm": true` (решение владельца
+  2026-12-23).
+- **Изменение поведения.** Затронуты только `ai`-аккаунты, у которых есть
+  `ai_config` без поля `use_llm`, при заданном глобальном `llm_config`: они
+  переходят с LLM-решений на rule-based. Чтобы оставить LLM, поставьте
+  `"use_llm": true`. Аккаунты с явным флагом и аккаунты без `ai_config` не
+  меняются.
+- Следствие для лока ИИ: `ai_config` с одним `min_confidence` или
+  `memory_path` теперь допустим для любой стратегии — умолчание больше не
+  включает LLM, и сообщение валидации про «defaults to true» убрано.
+- При старте для каждого `ai`-аккаунта пишется фактический режим решений
+  (`Decisions: LLM (use_llm)` / `rule-based (...)` / `supervisor ensemble ...`) —
+  `decision_path` в `mb-runtime`.
+- Тесты: `use_llm_is_off_unless_set`, `bare_ai_config_suits_a_price_only_strategy`
+  (`mb-config`), `decision_path::names_the_effective_mode` (`mb-runtime`).
+
+#### Лок ИИ по стратегии (план 09, этап B)
+- ИИ-входы (новости и сентимент, фундаментал, research, LLM) — свойство типа
+  стратегии, а не набор флагов: `StrategyType::uses_ai_inputs` (`mb-config`)
+  равно `true` только для `ai`.
+- `TradingConfig::validate` отвергает `ai_config` с `use_llm: true`,
+  `use_perplexica: true` или `decision_mode: "supervisor"` на любой другой
+  стратегии (`grid`, `interval`, `momentum`, `mean_reversion`, `multi`) — все
+  проблемы списком. Такие флаги раньше молча игнорировались решением.
+- **Изменение поведения.** Конфиг, где у rule-стратегии стоят эти флаги,
+  перестаёт загружаться. Миграция: уберите их из `ai_config` или выставите
+  `false` / `"agent"`.
+- Тик rule-стратегий больше не запрашивает новости, LLM-сентимент,
+  фундаментал и Perplexica (`ai_inputs_for` в `mb-runtime`), что бы ни было
+  включено у других аккаунтов: решение их не читало, а латентностью платило.
+  `check_news`/`fundamental_analysis` на таких стратегиях теперь описывают
+  только дашборд и до медленного прохода (этап B плана 09) не вычисляются.
+- При старте — одна строка INFO на аккаунт: ценовой стратегии — что ИИ-входы
+  для неё не запрашиваются, `ai` — фактический режим решений.
+- Тесты: `mb-config` (валидация, serde-умолчание `use_llm`), `mb-runtime`
+  (тик `momentum`/`ai` через `run_ai_account` + `MockBroker`).
+
 #### Крейт `llm-pipeline` выделен из `trader-bot`
 - Транспорт и парсинг LLM (`OllamaProvider`, trait `LlmProvider`,
   `extract_json_block`) переехали в workspace-крейт
@@ -171,6 +211,17 @@
 - `t-invest-sdk` 0.17.0 → 0.18.0.
 - План 08: этапы 0–1 выполнены (контракт `ResearchReport`, граф `langgraph`
   0.2.5 in-process, Redis-хранилище отчётов, токен-гейт).
+
+### Исправлено
+
+#### README: пример конфига и описания стратегий
+- Пример `account.json` не загружался (не хватало обязательных полей
+  `analysis_config`, `quantity_limit`, `risk_management`), а риски были
+  записаны долями вместо процентов (`max_loss_pct: 0.05` — это 0.05 %).
+  Теперь пример проверяется тестом `readme_config_example`.
+- Описания стратегий обещали Interval «новостной фон», Momentum — «LLM для
+  подтверждения»; в коде этого нет — описания приведены к коду, добавлены
+  `multi` и правило «ИИ — только для стратегии `ai`».
 
 ## [Unreleased] - 2026-07-31
 

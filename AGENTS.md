@@ -448,6 +448,7 @@ The pipeline script (`training/pipeline.sh`) runs:
 | **Edition** | Rust edition 2024 |
 | **Broker trait** | `mb_core::traits::Broker` |
 | **Config** | `trader-bot/config/account.json` loaded via serde JSON |
+| **AI inputs** | Only `strategy = "ai"` may call news, fundamentals, research or an LLM. `StrategyType::uses_ai_inputs` is the single source of truth; `TradingConfig::validate` rejects the AI flags on any other strategy |
 
 ## Plugin Manifests
 
