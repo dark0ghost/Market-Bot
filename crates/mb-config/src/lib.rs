@@ -112,10 +112,38 @@ pub enum StrategyType {
     Multi,
 }
 
+impl StrategyType {
+    /// Name as spelled in the config file, for validation and log messages.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            StrategyType::Interval => "interval",
+            StrategyType::Grid => "grid",
+            StrategyType::Momentum => "momentum",
+            StrategyType::MeanReversion => "mean_reversion",
+            StrategyType::Ai => "ai",
+            StrategyType::Multi => "multi",
+        }
+    }
+
+    /// Whether the strategy's decision reads AI inputs: news sentiment,
+    /// fundamentals, market research, an LLM. Only `ai` does. Grid and the
+    /// rule-based strategies decide on price alone, so fetching those inputs
+    /// in their tick would only add latency (an LLM sentiment call included).
+    ///
+    /// Single source of truth for [`TradingConfig::validate`], which rejects the
+    /// `ai_config` flags that would turn AI on for any other strategy, and for
+    /// the account tick, which skips the fetches.
+    pub fn uses_ai_inputs(&self) -> bool {
+        matches!(self, StrategyType::Ai)
+    }
+}
+
 /// AI strategy configuration
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct AiConfig {
-    /// Use LLM for decisions (if false, rule-based is used)
+    /// Use LLM for decisions (if false, rule-based is used). Opt-in: off by
+    /// default, so an `ai_config` added for `min_confidence` or `memory_path`
+    /// alone does not switch an LLM on.
     #[serde(default = "default_ai_use_llm")]
     pub use_llm: bool,
     /// Use FinBERT for news sentiment (if false, Ollama LLM is used)
@@ -150,7 +178,7 @@ pub enum DecisionMode {
 }
 
 fn default_ai_use_llm() -> bool {
-    true
+    false
 }
 
 fn default_ai_use_finbert() -> bool {
@@ -322,6 +350,29 @@ impl TradingConfig {
                     "{name}: min_confidence {} must be within 0..=1",
                     ai.min_confidence
                 ));
+            }
+            // AI inputs are a property of the strategy type. A strategy that
+            // decides on price alone cannot opt into them: the flags would be
+            // ignored by its decision while still switching an LLM on.
+            if !acc.strategy.strategy.uses_ai_inputs()
+                && let Some(ai) = &p.ai_config
+            {
+                let kind = acc.strategy.strategy.as_str();
+                if ai.use_llm {
+                    errors.push(format!(
+                        "{name}: strategy `{kind}` decides without an LLM — `use_llm` must be false"
+                    ));
+                }
+                if ai.decision_mode == DecisionMode::Supervisor {
+                    errors.push(format!(
+                        "{name}: strategy `{kind}` is not decided by the supervisor — `decision_mode` must be `agent`"
+                    ));
+                }
+                if ai.use_perplexica {
+                    errors.push(format!(
+                        "{name}: strategy `{kind}` does not read market research — `use_perplexica` must be false"
+                    ));
+                }
             }
             match (&acc.strategy.strategy, &p.grid_config) {
                 (StrategyType::Grid, None) => {
@@ -537,6 +588,156 @@ mod tests {
                 .contains("min_confidence")
         );
     }
+
+    #[test]
+    fn only_the_ai_strategy_reads_ai_inputs() {
+        assert!(StrategyType::Ai.uses_ai_inputs());
+        for kind in [
+            StrategyType::Grid,
+            StrategyType::Interval,
+            StrategyType::Momentum,
+            StrategyType::MeanReversion,
+            StrategyType::Multi,
+        ] {
+            assert!(!kind.uses_ai_inputs(), "{kind:?} decides on price alone");
+        }
+    }
+
+    /// Account 0 of the example as strategy `kind`, with every AI flag off and
+    /// `set` applied to its `ai_config`. The example account runs the LLM; a
+    /// price-only strategy starts from all flags off, as an operator would.
+    fn account_with_ai(kind: StrategyType, set: impl FnOnce(&mut AiConfig)) -> TradingConfig {
+        let mut cfg = example();
+        let acc = &mut cfg.accounts[0];
+        acc.strategy.strategy = kind;
+        if let Some(ai) = acc.strategy.parameters.ai_config.as_mut() {
+            ai.use_llm = false;
+            ai.use_perplexica = false;
+            ai.decision_mode = DecisionMode::Agent;
+            set(ai);
+        }
+        cfg
+    }
+
+    #[test]
+    fn ai_flags_on_a_price_only_strategy_are_rejected() {
+        let cfg = account_with_ai(StrategyType::Momentum, |ai| ai.use_llm = true);
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("strategy `momentum` decides without an LLM"),
+            "{err}"
+        );
+        assert!(err.contains("`use_llm` must be false"), "{err}");
+
+        // The grid needs its grid_config, so the AI error is the only one left.
+        let mut cfg = account_with_ai(StrategyType::Grid, |ai| ai.use_perplexica = true);
+        cfg.accounts[0].strategy.parameters.grid_config = Some(GridConfig {
+            lower_price: 100.0,
+            upper_price: 200.0,
+            grid_levels: 11,
+            order_size: 10,
+            grid_ratio: 0.5,
+        });
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("strategy `grid` does not read market research"),
+            "{err}"
+        );
+        assert!(err.contains("`use_perplexica` must be false"), "{err}");
+
+        // Every offending flag is reported in one pass.
+        let cfg = account_with_ai(StrategyType::Interval, |ai| {
+            ai.use_llm = true;
+            ai.decision_mode = DecisionMode::Supervisor;
+            ai.use_perplexica = true;
+        });
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("`decision_mode` must be `agent`"), "{err}");
+        assert!(err.contains("`use_llm` must be false"), "{err}");
+        assert!(err.contains("`use_perplexica` must be false"), "{err}");
+    }
+
+    #[test]
+    fn ai_strategy_keeps_every_ai_flag() {
+        account_with_ai(StrategyType::Ai, |ai| {
+            ai.use_llm = true;
+            ai.decision_mode = DecisionMode::Supervisor;
+            ai.use_perplexica = true;
+        })
+        .validate()
+        .expect("the `ai` strategy reads news, fundamentals and research");
+    }
+
+    #[test]
+    fn price_only_strategy_keeps_the_rest_of_ai_config() {
+        // `min_confidence` and `memory_path` apply to every strategy.
+        account_with_ai(StrategyType::Interval, |_| {})
+            .validate()
+            .expect("ai_config without the AI flags suits a price-only strategy");
+    }
+
+    /// A momentum account whose `ai_config` leaves `use_llm` out — what an
+    /// account gets when it adds the block for `min_confidence` alone.
+    fn config_with_bare_ai_config() -> TradingConfig {
+        serde_json::from_str(
+            r#"{
+              "type": "trading_config",
+              "credential": { "token": "t" },
+              "mode": "sandbox",
+              "accounts": [{
+                "instruments": [{
+                  "figi": "f", "ticker": "T", "name": "T", "enabled": true,
+                  "max_position_pct": 0.1,
+                  "analysis_config": {
+                    "check_news": false, "technical_analysis": false,
+                    "fundamental_analysis": false, "news_sources": [],
+                    "technical_indicators": [], "fundamental_metrics": []
+                  }
+                }],
+                "strategy": {
+                  "strategy": "momentum",
+                  "parameters": {
+                    "interval_size": "1h", "days_back_to_consider": 30,
+                    "quantity_limit": 1, "check_interval": 60,
+                    "ai_config": { "min_confidence": 0.5 }
+                  }
+                }
+              }]
+            }"#,
+        )
+        .expect("config parses")
+    }
+
+    /// The LLM is opt-in: a config that never says `use_llm` never gets one.
+    #[test]
+    fn use_llm_is_off_unless_set() {
+        assert!(!AiConfig::default().use_llm);
+        let cfg = config_with_bare_ai_config();
+        let ai = cfg.accounts[0]
+            .strategy
+            .parameters
+            .ai_config
+            .as_ref()
+            .expect("ai_config parses");
+        assert!(!ai.use_llm);
+    }
+
+    #[test]
+    fn bare_ai_config_suits_a_price_only_strategy() {
+        // Nothing to lock — the omitted flags are off — and `min_confidence` stays.
+        let cfg = config_with_bare_ai_config();
+        cfg.validate()
+            .expect("ai_config without the AI flags suits a price-only strategy");
+        let min_confidence = cfg.accounts[0]
+            .strategy
+            .parameters
+            .ai_config
+            .as_ref()
+            .map(|ai| ai.min_confidence)
+            .expect("ai_config parses");
+        assert_eq!(min_confidence, 0.5);
+    }
+
     #[test]
     fn cli_arg_wins_over_env_and_candidates() {
         let path = pick_config_path(

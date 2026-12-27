@@ -21,7 +21,7 @@ use mb_runtime as runtime;
 
 use mb_execution::PositionTracker;
 use runtime::account_runner::{
-    AccountRuntime, AiServices, rule_strategy_kind, run_ai_account, run_grid_account,
+    AccountRuntime, AiServices, decision_path, rule_strategy_kind, run_ai_account, run_grid_account,
 };
 use runtime::broker_setup::{AccountBroker, init_broker};
 use runtime::strategy_setup::create_strategy;
@@ -547,6 +547,22 @@ async fn main() -> Result<()> {
         };
         let strategy = create_strategy(account, agent.clone());
         log::info!("Strategy for {}: {}", aid, strategy.name());
+        // Put the effective mode on record once: a price-only strategy gets no
+        // AI inputs (so a `check_news` flag on it is no surprise), and for `ai`
+        // the decision maker may come from a default rather than the file.
+        if account.strategy.strategy.uses_ai_inputs() {
+            log::info!(
+                "[{}] Decisions: {}",
+                aid,
+                decision_path(account, config.llm_config.is_some())
+            );
+        } else {
+            log::info!(
+                "[{}] Strategy `{}` decides on price alone: news, fundamentals and research are not fetched for it",
+                aid,
+                account.strategy.strategy.as_str()
+            );
+        }
         strategy_registry.register(strategy);
         agents.push(Some(agent));
     }

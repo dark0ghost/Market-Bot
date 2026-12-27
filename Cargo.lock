@@ -1811,6 +1811,7 @@ name = "mb-runtime"
 version = "0.3.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "chrono",
  "llm-pipeline",
  "log",
@@ -1826,6 +1827,7 @@ dependencies = [
  "mb-research",
  "mb-strategy",
  "prost-types",
+ "serde_json",
  "t-invest-sdk",
  "tokio",
 ]

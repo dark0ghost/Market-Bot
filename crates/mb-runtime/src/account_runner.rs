@@ -134,6 +134,42 @@ pub fn rule_strategy_kind(account: &AccountConfig) -> Option<StrategyType> {
     }
 }
 
+/// AI inputs one tick of `account` may wait for on `instrument`.
+///
+/// Only the `ai` strategy reads them ([`StrategyType::uses_ai_inputs`]). Grid and
+/// the rule-based strategies decide on price alone — `signal_to_decision` takes
+/// none of these — so for them every field is `false`, whatever the instrument's
+/// `analysis_config` says or another account enabled. Their tick would else pay
+/// for RSS, an LLM sentiment call and Perplexica without ever using the result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AiInputs {
+    /// RSS headlines plus sentiment.
+    pub news: bool,
+    /// MOEX fundamentals.
+    pub fundamentals: bool,
+    /// Perplexica research (legacy agent or the plan-08 graph), when configured.
+    pub research: bool,
+}
+
+pub fn ai_inputs_for(
+    account: &AccountConfig,
+    instrument: &mb_config::InstrumentConfig,
+) -> AiInputs {
+    if account.strategy.strategy.uses_ai_inputs() {
+        AiInputs {
+            news: instrument.analysis_config.check_news,
+            fundamentals: instrument.analysis_config.fundamental_analysis,
+            research: true,
+        }
+    } else {
+        AiInputs {
+            news: false,
+            fundamentals: false,
+            research: false,
+        }
+    }
+}
+
 /// Run one analysis + decision pass over every enabled instrument of an account.
 ///
 /// `feed` receives an analysis snapshot per instrument after the decision is
@@ -340,8 +376,15 @@ pub async fn run_ai_account(
             None
         };
 
-        let news = get_news_for_instrument(instrument, svc.news_analyzer, svc.news_sentiment).await;
-        let fund = if instrument.analysis_config.fundamental_analysis {
+        // Only the `ai` strategy reads news, fundamentals and research. Any
+        // other strategy would just pay their latency (LLM sentiment included).
+        let ai = ai_inputs_for(account, instrument);
+        let news = if ai.news {
+            get_news_for_instrument(instrument, svc.news_analyzer, svc.news_sentiment).await
+        } else {
+            None
+        };
+        let fund = if ai.fundamentals {
             svc.fundamental_data
                 .get_fundamental_data(&instrument.ticker, &instrument.name)
                 .await
@@ -354,16 +397,20 @@ pub async fn run_ai_account(
         // Research source: the multi-step graph (plan 08) when enabled, the
         // legacy three-query Perplexica agent otherwise. A total failure
         // leaves market_research empty rather than blocking the decision.
-        let market_research = match svc.graph_researcher {
-            Some(runner) => runner.research(&instrument.ticker, &instrument.name).await,
-            None => match svc.research {
-                Some(research) => {
-                    research
-                        .research(&instrument.ticker, &instrument.name)
-                        .await
-                }
-                None => None,
-            },
+        let market_research = if !ai.research {
+            None
+        } else {
+            match svc.graph_researcher {
+                Some(runner) => runner.research(&instrument.ticker, &instrument.name).await,
+                None => match svc.research {
+                    Some(research) => {
+                        research
+                            .research(&instrument.ticker, &instrument.name)
+                            .await
+                    }
+                    None => None,
+                },
+            }
         };
 
         // Per-instrument detector: interleaving prices of different tickers
@@ -655,7 +702,11 @@ fn llm_config_enabled(account: &AccountConfig, svc: &AiServices<'_>) -> bool {
     // Spec: an account calls the LLM only when it opted in (use_llm) AND a
     // global llm_config exists. `strategy: "ai"` alone no longer forces LLM
     // calls against a default-constructed provider.
-    svc.llm_configured
+    llm_decision_on(account, svc.llm_configured)
+}
+
+fn llm_decision_on(account: &AccountConfig, llm_configured: bool) -> bool {
+    llm_configured
         && account
             .strategy
             .parameters
@@ -663,6 +714,26 @@ fn llm_config_enabled(account: &AccountConfig, svc: &AiServices<'_>) -> bool {
             .as_ref()
             .map(|c| c.use_llm)
             .unwrap_or(false)
+}
+
+/// Who decides for an `ai` account, spelled out for the startup log. Mirrors
+/// the dispatch in [`run_ai_account`], so a mode that comes from a default is
+/// on record rather than implied: `use_llm` is opt-in, and the LLM also needs
+/// a global `llm_config`.
+pub fn decision_path(account: &AccountConfig, llm_configured: bool) -> &'static str {
+    let Some(ai) = account.strategy.parameters.ai_config.as_ref() else {
+        return "rule-based (`ai_config` is not set)";
+    };
+    if ai.decision_mode == DecisionMode::Supervisor {
+        return "supervisor ensemble (`decision_mode = \"supervisor\"`)";
+    }
+    if llm_decision_on(account, llm_configured) {
+        "LLM (`use_llm`)"
+    } else if ai.use_llm {
+        "rule-based (`use_llm` is on, but there is no `llm_config`)"
+    } else {
+        "rule-based (`use_llm` is off)"
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -849,5 +920,242 @@ mod tests {
         assert_eq!(daily_pnl(&mut anchor, d1, 950.0), (-50.0, 1000.0));
         // New day: loss resets against the new opening equity.
         assert_eq!(daily_pnl(&mut anchor, d2, 950.0), (0.0, 950.0));
+    }
+
+    mod decision_path {
+        use mb_config::AccountConfig;
+
+        use crate::account_runner::decision_path;
+
+        /// An `ai` account; `ai_config` is spliced in verbatim when given.
+        fn ai_account(ai_config: Option<&str>) -> AccountConfig {
+            let ai = ai_config
+                .map(|c| format!(",\"ai_config\": {c}"))
+                .unwrap_or_default();
+            serde_json::from_str(&format!(
+                r#"{{
+                    "instruments": [{{
+                        "figi": "f", "ticker": "T", "name": "T", "enabled": true,
+                        "max_position_pct": 0.1,
+                        "analysis_config": {{
+                            "check_news": false, "technical_analysis": false,
+                            "fundamental_analysis": false, "news_sources": [],
+                            "technical_indicators": [], "fundamental_metrics": []
+                        }}
+                    }}],
+                    "strategy": {{ "strategy": "ai", "parameters": {{
+                        "interval_size": "1h", "days_back_to_consider": 30,
+                        "quantity_limit": 1, "check_interval": 60{ai}
+                    }} }}
+                }}"#
+            ))
+            .expect("account parses")
+        }
+
+        #[test]
+        fn names_the_effective_mode() {
+            assert!(
+                decision_path(&ai_account(None), true).starts_with("rule-based"),
+                "no ai_config"
+            );
+            // `use_llm` is opt-in: a bare `ai_config` stays rule-based even
+            // with a global llm_config.
+            assert!(
+                decision_path(&ai_account(Some("{}")), true).starts_with("rule-based"),
+                "bare ai_config"
+            );
+            // An account that did opt in still needs the global llm_config.
+            let on = ai_account(Some(r#"{"use_llm": true}"#));
+            assert!(
+                decision_path(&on, false).starts_with("rule-based"),
+                "no llm_config"
+            );
+            assert_eq!(decision_path(&on, true), "LLM (`use_llm`)");
+            // The supervisor ensemble decides before either is consulted.
+            let supervisor =
+                ai_account(Some(r#"{"use_llm": true, "decision_mode": "supervisor"}"#));
+            assert!(
+                decision_path(&supervisor, false).starts_with("supervisor"),
+                "supervisor"
+            );
+        }
+    }
+
+    /// AI inputs are a property of the strategy type: a price-only strategy
+    /// must get through its tick without touching news, fundamentals or research.
+    mod ai_inputs {
+        use llm_pipeline::OllamaProvider;
+        use mb_analysis::NewsItem;
+        use mb_analysis::news_llm::BatchSentimentResult;
+        use mb_analysis::{FundamentalDataService, NewsAnalyzer, NewsSentimentAnalyzer};
+        use mb_api::feed::{AnalysisFeed, AnalysisSnapshot};
+        use mb_broker::mock::MockBroker;
+        use mb_config::{AccountConfig, StrategyType};
+        use mb_decision::agent::{OllamaQuery, TradingAgent};
+        use mb_execution::PositionTracker;
+        use std::sync::Arc;
+
+        use async_trait::async_trait;
+
+        use crate::account_runner::{
+            AccountRuntime, AiInputs, AiServices, ai_inputs_for, rule_strategy_kind, run_ai_account,
+        };
+        use crate::broker_setup::AccountBroker;
+        use crate::strategy_setup::create_strategy;
+
+        /// A sentiment service that must never be asked: the ticks under test
+        /// either decide on price alone or run without any headline to score.
+        struct PanickingSentiment;
+
+        #[async_trait]
+        impl NewsSentimentAnalyzer for PanickingSentiment {
+            async fn analyze_news_batch(
+                &self,
+                _ticker: &str,
+                _company_name: &str,
+                _items: &[NewsItem],
+            ) -> anyhow::Result<BatchSentimentResult> {
+                panic!("sentiment was requested without a headline to score")
+            }
+        }
+
+        /// One SBER instrument with `check_news` on; `strategy` decides who reads it.
+        fn account(strategy: &str) -> AccountConfig {
+            serde_json::from_str(&format!(
+                r#"{{
+                    "account_id": "test",
+                    "broker": "mock",
+                    "instruments": [{{
+                        "figi": "BBG004730N88",
+                        "ticker": "SBER",
+                        "name": "Сбербанк",
+                        "enabled": true,
+                        "max_position_pct": 0.1,
+                        "analysis_config": {{
+                            "check_news": true,
+                            "technical_analysis": true,
+                            "fundamental_analysis": false,
+                            "news_sources": [],
+                            "technical_indicators": [],
+                            "fundamental_metrics": []
+                        }}
+                    }}],
+                    "strategy": {{
+                        "strategy": "{strategy}",
+                        "parameters": {{
+                            "interval_size": "1h",
+                            "days_back_to_consider": 30,
+                            "quantity_limit": 1,
+                            "check_interval": 60
+                        }}
+                    }}
+                }}"#
+            ))
+            .expect("test account parses")
+        }
+
+        /// One tick of `account` against a mock broker, with no feed, no research
+        /// and no LLM configured. Returns what the tick published.
+        async fn tick(account: &AccountConfig) -> Vec<AnalysisSnapshot> {
+            let agent = Arc::new(
+                TradingAgent::new(
+                    Box::new(OllamaQuery::new(OllamaProvider::new(
+                        "test".to_string(),
+                        "http://127.0.0.1".to_string(),
+                        1,
+                    ))),
+                    "test".to_string(),
+                    None,
+                )
+                .expect("agent without a memory file"),
+            );
+            let strategy =
+                rule_strategy_kind(account).map(|_| create_strategy(account, agent.clone()));
+            let ab = AccountBroker {
+                broker: Arc::new(MockBroker::new("test".to_string(), 100_000.0)),
+                sdk: None,
+            };
+            let mut rt = AccountRuntime {
+                agent,
+                tracker: PositionTracker::new(None),
+                strategy,
+                supervisor: None,
+                day_start: None,
+            };
+            let technical_analyzer = mb_analysis::TechnicalAnalyzer::new();
+            let news_analyzer = NewsAnalyzer::new(Vec::new());
+            let sentiment = PanickingSentiment;
+            let fundamental_data = FundamentalDataService::new();
+            let ollama = OllamaProvider::new("test".to_string(), "http://127.0.0.1".to_string(), 1);
+            let svc = AiServices {
+                technical_analyzer: &technical_analyzer,
+                news_analyzer: &news_analyzer,
+                news_sentiment: &sentiment,
+                fundamental_data: &fundamental_data,
+                ollama: &ollama,
+                model_name: "test",
+                research: None,
+                graph_researcher: None,
+                finam_data: None,
+                tinvest_data: None,
+                finbert: None,
+                llm_configured: false,
+            };
+            let feed = AnalysisFeed::new();
+            let mut regimes = std::collections::HashMap::new();
+            run_ai_account(
+                account,
+                &ab,
+                &mut rt,
+                &svc,
+                &mut regimes,
+                Some(feed.as_ref()),
+            )
+            .await
+            .expect("tick completes");
+            feed.snapshots()
+        }
+
+        #[test]
+        fn ai_inputs_follow_the_strategy_type() {
+            let mut acc = account("interval");
+            let price_only = AiInputs {
+                news: false,
+                fundamentals: false,
+                research: false,
+            };
+            assert_eq!(ai_inputs_for(&acc, &acc.instruments[0]), price_only);
+            // `check_news` and `fundamental_analysis` describe the dashboard
+            // only: they do not turn the inputs on for a price-only strategy.
+            acc.instruments[0].analysis_config.fundamental_analysis = true;
+            assert_eq!(ai_inputs_for(&acc, &acc.instruments[0]), price_only);
+
+            // Only `ai` reads them, and then per its instrument flags.
+            acc.strategy.strategy = StrategyType::Ai;
+            assert_eq!(
+                ai_inputs_for(&acc, &acc.instruments[0]),
+                AiInputs {
+                    news: true,
+                    fundamentals: true,
+                    research: true,
+                }
+            );
+        }
+
+        #[tokio::test]
+        async fn price_only_tick_skips_the_news_pass() {
+            let snapshots = tick(&account("momentum")).await;
+            let snapshot = snapshots.last().expect("the tick published its analysis");
+            assert_eq!(snapshot.ticker, "SBER");
+            assert!(snapshot.news.is_none(), "{snapshot:?}");
+        }
+
+        #[tokio::test]
+        async fn ai_tick_runs_the_news_pass() {
+            let snapshots = tick(&account("ai")).await;
+            let snapshot = snapshots.last().expect("the tick published its analysis");
+            // No feed is configured, so the pass finds zero headlines — but it ran.
+            assert!(snapshot.news.is_some(), "{snapshot:?}");
+        }
     }
 }
