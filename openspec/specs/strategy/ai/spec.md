@@ -21,6 +21,14 @@ The system SHALL accept `AiConfig` with use_llm (bool), min_confidence, max_posi
 - **WHEN** decision confidence < min_confidence
 - **THEN** signal not generated (treated as Hold)
 
+#### Scenario: LLM mode is opt-in
+- **WHEN** `AiConfig` leaves use_llm unset
+- **THEN** use_llm is false and the strategy runs rule-based
+
+#### Scenario: LLM mode needs a global LLM configuration
+- **WHEN** use_llm = true and the config has no `llm_config` section
+- **THEN** the strategy runs rule-based and no decision LLM call is attempted
+
 ### Requirement: AI strategy uses TradingAgent for decisions
 The system SHALL delegate decision making to `TradingAgent` which orchestrates AnalystAgent and SupervisorAgent.
 
