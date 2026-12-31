@@ -1560,6 +1560,7 @@ version = "0.3.0"
 dependencies = [
  "anyhow",
  "ollama-rs",
+ "tokio",
 ]
 
 [[package]]
@@ -1755,6 +1756,7 @@ dependencies = [
  "mb-broker",
  "mb-core",
  "mb-decision",
+ "serde",
  "serde_json",
  "t-invest-sdk",
  "tokio",
@@ -1798,6 +1800,7 @@ dependencies = [
  "langgraph",
  "llm-pipeline",
  "log",
+ "mb-analysis",
  "mb-core",
  "mb-mcp",
  "redis",

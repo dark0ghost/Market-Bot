@@ -1,10 +1,13 @@
 //! The chat transport: one request per call, no history kept.
 
+use std::time::Duration;
+
 use ollama_rs::Ollama;
 use ollama_rs::error::OllamaError;
 use ollama_rs::generation::chat::request::ChatMessageRequest;
 use ollama_rs::generation::chat::{ChatMessage, ChatMessageResponse};
 use ollama_rs::generation::parameters::FormatType;
+use tokio::time::timeout;
 
 /// Provider-agnostic chat port. Async methods in an inherent trait (edition
 /// 2024 style, mirrors the original `trader-bot` definition).
@@ -16,6 +19,10 @@ pub trait LlmProvider<T, E> {
 pub type LlmError = OllamaError;
 pub type LlmMessage = ChatMessageResponse;
 
+/// Wall-clock budget for one LLM call, when nothing else is configured. A hung
+/// Ollama must not stall the tick forever (plan 09, stage B).
+pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// Stateless Ollama chat client: one request per call, no history kept.
 ///
 /// This used to hold a `Coordinator`, which accumulates every message. That grew
@@ -24,6 +31,9 @@ pub type LlmMessage = ChatMessageResponse;
 pub struct OllamaProvider {
     model: String,
     ollama: Ollama,
+    /// Wall-clock budget for one call; the call errors out (and the caller
+    /// falls back to rule-based) when it runs out.
+    timeout: Duration,
 }
 
 impl Clone for OllamaProvider {
@@ -31,14 +41,29 @@ impl Clone for OllamaProvider {
         OllamaProvider {
             model: self.model.clone(),
             ollama: self.ollama.clone(),
+            timeout: self.timeout,
         }
     }
 }
 
 impl OllamaProvider {
     pub fn new(model: String, host: String, port: u16) -> Self {
+        Self::with_timeout(model, host, port, DEFAULT_CALL_TIMEOUT)
+    }
+
+    /// Set the wall-clock budget for one call (plan 09, stage B).
+    pub fn with_timeout(model: String, host: String, port: u16, timeout: Duration) -> Self {
         let ollama = Ollama::builder().host(host).port(port).build();
-        OllamaProvider { model, ollama }
+        OllamaProvider {
+            model,
+            ollama,
+            timeout,
+        }
+    }
+
+    /// The wall-clock budget for one call.
+    pub fn timeout(&self) -> Duration {
+        self.timeout
     }
 
     /// The request one `send_message` call puts on the wire. Exposed so a test can
@@ -66,8 +91,20 @@ impl Default for OllamaProvider {
 impl LlmProvider<LlmMessage, LlmError> for OllamaProvider {
     async fn send_message(&self, text: String) -> Result<ChatMessageResponse, OllamaError> {
         // `send_chat_messages` takes the request by value and keeps no history,
-        // so each call is independent of every call before it.
-        self.ollama.send_chat_messages(self.request(text)).await
+        // so each call is independent of every call before it. The call is
+        // bounded: a hung Ollama must not stall the tick forever.
+        match timeout(
+            self.timeout,
+            self.ollama.send_chat_messages(self.request(text)),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_elapsed) => Err(OllamaError::Other(format!(
+                "Ollama call timed out after {:?}",
+                self.timeout
+            ))),
+        }
     }
 }
 
@@ -99,5 +136,55 @@ mod tests {
         let clone = provider.clone();
         assert_eq!(clone.model(), "fin-expert");
         assert_eq!(provider.model(), "fin-expert");
+        assert_eq!(clone.timeout(), DEFAULT_CALL_TIMEOUT);
+    }
+
+    #[test]
+    fn with_timeout_sets_the_budget() {
+        let provider = OllamaProvider::with_timeout(
+            "m".to_string(),
+            "http://localhost".into(),
+            11434,
+            Duration::from_secs(5),
+        );
+        assert_eq!(provider.timeout(), Duration::from_secs(5));
+    }
+
+    /// A server on an ephemeral port that accepts connections and never
+    /// answers: exactly what a hung Ollama looks like from the outside.
+    /// Returns the port to point the provider at.
+    async fn hung_server() -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Accept connections and hold the sockets open without ever reading or
+        // answering: the request hangs until the caller's timeout fires.
+        tokio::spawn(async move {
+            let mut kept = Vec::new();
+            loop {
+                if let Ok((socket, _)) = listener.accept().await {
+                    kept.push(socket);
+                }
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn a_hung_ollama_times_out_instead_of_stalling() {
+        let port = hung_server().await;
+        let provider = OllamaProvider::with_timeout(
+            "test".to_string(),
+            "http://127.0.0.1".to_string(),
+            port,
+            Duration::from_millis(300),
+        );
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            provider.send_message("ping".to_string()),
+        )
+        .await
+        .expect("the call must return, not hang forever")
+        .expect_err("a hung server must not answer");
+        assert!(err.to_string().contains("timed out"), "{err}");
     }
 }

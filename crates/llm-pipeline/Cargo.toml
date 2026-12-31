@@ -10,3 +10,4 @@ publish = false
 [dependencies]
 ollama-rs = { workspace = true }
 anyhow = { workspace = true }
+tokio = { workspace = true, features = ["time", "macros", "rt"] }

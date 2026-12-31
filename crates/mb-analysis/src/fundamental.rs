@@ -1,5 +1,6 @@
 /// Fundamental analysis result
-#[derive(Debug, Clone)]
+use serde::{Deserialize, Serialize};
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FundamentalAnalysis {
     pub ticker: String,
     pub company_name: String,
@@ -16,7 +17,7 @@ pub struct FundamentalAnalysis {
 }
 
 /// Valuation multiples
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ValuationMetrics {
     pub pe_ratio: Option<f64>,
     pub forward_pe: Option<f64>,
@@ -27,7 +28,7 @@ pub struct ValuationMetrics {
 }
 
 /// Profitability metrics
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProfitabilityMetrics {
     pub gross_margin: Option<f64>,
     pub operating_margin: Option<f64>,
@@ -38,7 +39,7 @@ pub struct ProfitabilityMetrics {
 }
 
 /// Financial health metrics
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FinancialHealthMetrics {
     pub current_ratio: Option<f64>,
     pub quick_ratio: Option<f64>,
@@ -49,7 +50,7 @@ pub struct FinancialHealthMetrics {
 }
 
 /// Growth metrics
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GrowthMetrics {
     pub revenue_growth_yoy: Option<f64>,
     pub earnings_growth_yoy: Option<f64>,
@@ -60,7 +61,7 @@ pub struct GrowthMetrics {
 }
 
 /// Dividend metrics
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DividendMetrics {
     pub dividend_yield: Option<f64>,
     pub payout_ratio: Option<f64>,
@@ -69,7 +70,7 @@ pub struct DividendMetrics {
 }
 
 /// Company rating
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum CompanyRating {
     Excellent, // 80-100
     Good,      // 60-79

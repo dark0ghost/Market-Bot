@@ -79,7 +79,11 @@ impl NetworkDestination {
     pub fn new(url: &str, level_threshold: Level) -> Self {
         NetworkDestination {
             url: url.to_string(),
-            client: reqwest::Client::new(),
+            // A hung collector must not stall a log call.
+            client: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(5))
+                .build()
+                .unwrap_or_default(),
             level_threshold,
         }
     }

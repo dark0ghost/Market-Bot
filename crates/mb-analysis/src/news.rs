@@ -1,4 +1,5 @@
-use anyhow::Result;
+use anyhow::{Result, anyhow};
+use futures::future::join_all;
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use reqwest::Client;
@@ -7,13 +8,52 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
+/// A cached feed result: the parsed articles, or the failure — so a down feed
+/// is retried after [`FAILED_FEED_TTL`], not on every instrument's every tick.
+#[derive(Clone)]
+struct CachedFeed {
+    fetched_at: Instant,
+    result: CachedFeedResult,
+}
+
+#[derive(Clone)]
+enum CachedFeedResult {
+    Ok(Vec<NewsArticle>),
+    Failed,
+}
+
+impl CachedFeed {
+    /// How long the entry may be reused. A success keeps the usual TTL; a
+    /// failure is retried sooner (plan 09, stage B).
+    fn ttl(&self) -> Duration {
+        match &self.result {
+            CachedFeedResult::Ok(_) => FEED_TTL,
+            CachedFeedResult::Failed => FAILED_FEED_TTL,
+        }
+    }
+
+    fn is_fresh(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.fetched_at) < self.ttl()
+    }
+
+    fn articles(&self) -> Result<Vec<NewsArticle>> {
+        match &self.result {
+            CachedFeedResult::Ok(articles) => Ok(articles.clone()),
+            CachedFeedResult::Failed => Err(anyhow!("fetch failed recently (cached)")),
+        }
+    }
+}
+
 /// How long a parsed RSS feed is reused before it is fetched again. The
 /// pipeline analyses every instrument on every tick, so without this each
 /// instrument re-downloads all nine feeds.
 const FEED_TTL: Duration = Duration::from_secs(300);
+/// A failed feed is retried sooner than a successful one is refreshed: an
+/// outage must not be remembered for the full five minutes.
+const FAILED_FEED_TTL: Duration = Duration::from_secs(60);
 
 /// News search result
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NewsArticle {
     pub title: String,
     pub content: String,
@@ -64,7 +104,7 @@ impl std::fmt::Display for Sentiment {
 }
 
 /// Aggregated news sentiment by instrument
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NewsSentiment {
     pub ticker: String,
     pub overall_sentiment: Sentiment,
@@ -145,7 +185,7 @@ pub struct NewsAnalyzer {
     feeds: Vec<RssFeed>,
     /// feed name → (fetched at, parsed articles). Failures are not cached: a
     /// feed that was down is retried on the next tick.
-    feed_cache: Mutex<HashMap<String, (Instant, Vec<NewsArticle>)>>,
+    feed_cache: Mutex<HashMap<String, CachedFeed>>,
 }
 
 impl NewsAnalyzer {
@@ -165,13 +205,19 @@ impl NewsAnalyzer {
 
     /// Analyze news by instrument
     pub async fn analyze(&self, ticker: &str, company_name: &str) -> Result<NewsSentiment> {
-        let mut articles = Vec::new();
+        // Feeds are fetched concurrently (plan 09, stage B): one slow feed must
+        // not stretch the wall clock by the sum of the others' timeouts.
+        let fetched = join_all(self.feeds.iter().map(|feed| self.fetch_feed(feed))).await;
 
-        for feed in &self.feeds {
-            let feed_articles = self.fetch_feed(feed).await.unwrap_or_else(|e| {
-                log::warn!("RSS fetch failed for {}: {}", feed.name, e);
-                Vec::new()
-            });
+        let mut articles = Vec::new();
+        for (feed, feed_articles) in self.feeds.iter().zip(fetched) {
+            let feed_articles = match feed_articles {
+                Ok(articles) => articles,
+                Err(e) => {
+                    log::warn!("RSS fetch failed for {}: {}", feed.name, e);
+                    continue;
+                }
+            };
             // Keep only items that mention the instrument.
             articles.extend(
                 feed_articles
@@ -199,13 +245,32 @@ impl NewsAnalyzer {
     ///
     /// The cache is keyed by feed name and shared across instruments: headlines
     /// are the same for every ticker, only the instrument filter below differs.
+    /// A failed fetch is also cached (with a shorter TTL, plan 09, stage B): a
+    /// down feed is not re-attempted by every instrument on every tick.
     async fn fetch_feed(&self, feed: &RssFeed) -> Result<Vec<NewsArticle>> {
-        if let Some((at, articles)) = self.feed_cache.lock().await.get(&feed.name)
-            && at.elapsed() < FEED_TTL
+        let now = Instant::now();
+        if let Some(entry) = self.feed_cache.lock().await.get(&feed.name)
+            && entry.is_fresh(now)
         {
-            return Ok(articles.clone());
+            return entry.articles();
         }
 
+        let fetched = self.try_fetch(feed).await;
+        self.feed_cache.lock().await.insert(
+            feed.name.clone(),
+            CachedFeed {
+                fetched_at: Instant::now(),
+                result: match &fetched {
+                    Ok(articles) => CachedFeedResult::Ok(articles.clone()),
+                    Err(_) => CachedFeedResult::Failed,
+                },
+            },
+        );
+        fetched
+    }
+
+    /// The actual network fetch of one feed.
+    async fn try_fetch(&self, feed: &RssFeed) -> Result<Vec<NewsArticle>> {
         let body = self
             .client
             .get(&feed.url)
@@ -213,12 +278,7 @@ impl NewsAnalyzer {
             .await?
             .error_for_status()?;
         let text = body.text().await?;
-        let articles = parse_rss(&text, &feed.name);
-        self.feed_cache
-            .lock()
-            .await
-            .insert(feed.name.clone(), (Instant::now(), articles.clone()));
-        Ok(articles)
+        Ok(parse_rss(&text, &feed.name))
     }
 
     /// Calculate overall sentiment score
@@ -506,11 +566,13 @@ mod tests {
             published_at: None,
             sentiment: None,
         }];
-        analyzer
-            .feed_cache
-            .lock()
-            .await
-            .insert("test".to_string(), (Instant::now(), seeded));
+        analyzer.feed_cache.lock().await.insert(
+            "test".to_string(),
+            CachedFeed {
+                fetched_at: Instant::now(),
+                result: CachedFeedResult::Ok(seeded),
+            },
+        );
 
         let articles = analyzer.fetch_feed(&feed).await.expect("from cache");
         assert_eq!(articles.len(), 1);
@@ -529,11 +591,46 @@ mod tests {
         let stale = Instant::now()
             .checked_sub(FEED_TTL + Duration::from_secs(1))
             .expect("system uptime");
-        analyzer
-            .feed_cache
-            .lock()
-            .await
-            .insert("test".to_string(), (stale, vec![]));
+        analyzer.feed_cache.lock().await.insert(
+            "test".to_string(),
+            CachedFeed {
+                fetched_at: stale,
+                result: CachedFeedResult::Ok(vec![]),
+            },
+        );
         assert!(analyzer.fetch_feed(&feed).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_failed_feed_is_negatively_cached_between_ticks() {
+        let analyzer = NewsAnalyzer::new(vec![]);
+        let feed = RssFeed {
+            name: "test".to_string(),
+            url: "http://127.0.0.1:1/never".to_string(),
+        };
+        // First call hits the network and fails; the failure must be recorded.
+        let first = analyzer.fetch_feed(&feed).await;
+        assert!(first.is_err());
+        let cached = analyzer.feed_cache.lock().await.get("test").cloned();
+        let cached = cached.expect("failure must be cached");
+        assert!(matches!(cached.result, CachedFeedResult::Failed));
+        assert!(cached.is_fresh(Instant::now()));
+        // A second call within FAILED_FEED_TTL is served from the cache.
+        let second = analyzer
+            .fetch_feed(&feed)
+            .await
+            .expect_err("cached failure");
+        assert!(second.to_string().contains("cached"), "{second}");
+
+        // The negative entry expires much sooner than a successful one.
+        let old = Instant::now()
+            .checked_sub(FAILED_FEED_TTL + Duration::from_secs(1))
+            .expect("system uptime");
+        let stale = CachedFeed {
+            fetched_at: old,
+            result: CachedFeedResult::Failed,
+        };
+        assert!(!stale.is_fresh(Instant::now()));
+        assert!(FEED_TTL > FAILED_FEED_TTL);
     }
 }

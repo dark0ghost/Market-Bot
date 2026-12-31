@@ -11,6 +11,7 @@ pub mod research_graph;
 pub mod research_report;
 pub mod research_store_redis;
 pub mod retry;
+pub mod signal_store;
 
 pub use config::ResearchGraphConfig;
 pub use metrics::{ResearchMetrics, ResearchSnapshot};
@@ -21,3 +22,4 @@ pub use research_report::{
     ResearchSource, ResearchStore,
 };
 pub use research_store_redis::RedisReportStore;
+pub use signal_store::{MemorySignalStore, RedisSignalStore, SignalSnapshot, SignalStore};
