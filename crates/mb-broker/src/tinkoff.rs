@@ -63,6 +63,25 @@ fn money_to_f64(m: &MoneyValue) -> f64 {
     m.units as f64 + m.nano as f64 / 1_000_000_000.0
 }
 
+/// One row of the stop-order list in the pipeline's terms: bare ticker, shares
+/// instead of lots, and a flag for "still waiting for its trigger".
+fn stop_order_view(
+    stop: &t_invest_sdk::api::StopOrder,
+    ticker: &str,
+    lot_size: i32,
+) -> StopOrderView {
+    use t_invest_sdk::api::StopOrderStatusOption;
+    StopOrderView {
+        stop_order_id: stop.stop_order_id.clone(),
+        instrument: ticker.to_string(),
+        // Stop orders number their directions the way plain orders do.
+        action: map_tinkoff_direction(stop.direction),
+        quantity: (stop.lots_requested * lot_size.max(1) as i64) as i32,
+        stop_price: stop.stop_price.as_ref().map(money_to_f64).unwrap_or(0.0),
+        working: stop.status == StopOrderStatusOption::StopOrderStatusActive as i32,
+    }
+}
+
 /// Convert a quantity in shares into lots. Floors when not divisible
 /// (never buy more than asked). Returns `None` if the result is zero,
 /// so the caller can reject the order before it reaches the exchange.
@@ -143,6 +162,36 @@ mod tests {
         let q = to_quotation(-1.005);
         assert_eq!(q.units, -1);
         assert_eq!(q.nano, -5_000_000);
+    }
+
+    #[test]
+    fn stop_order_view_converts_lots_and_flags_working() {
+        use t_invest_sdk::api::{MoneyValue, StopOrder, StopOrderDirection, StopOrderStatusOption};
+        let stop = StopOrder {
+            stop_order_id: "stop-1".to_string(),
+            lots_requested: 3,
+            direction: StopOrderDirection::Sell as i32,
+            stop_price: Some(MoneyValue {
+                units: 285,
+                nano: 500_000_000,
+                ..Default::default()
+            }),
+            status: StopOrderStatusOption::StopOrderStatusActive as i32,
+            ticker: "SBER".to_string(),
+            ..Default::default()
+        };
+        let view = stop_order_view(&stop, "SBER", 10);
+        assert_eq!(view.stop_order_id, "stop-1");
+        assert_eq!(view.action, OrderAction::Sell);
+        assert_eq!(view.quantity, 30, "lots are reported back in shares");
+        assert!(approx_eq(view.stop_price, 285.5));
+        assert!(view.working);
+
+        let done = StopOrder {
+            status: StopOrderStatusOption::StopOrderStatusExecuted as i32,
+            ..stop
+        };
+        assert!(!stop_order_view(&done, "SBER", 10).working);
     }
 
     fn approx_eq(a: f64, b: f64) -> bool {
@@ -917,6 +966,68 @@ impl Broker for TinkoffBroker {
             created_at: Utc::now(),
             message: format!("Stop {:?} placed via Tinkoff", request.kind),
         })
+    }
+
+    /// Stop orders of the account in every status: callers tell the live ones
+    /// by `working`. Converted the way `get_orders` converts — bare ticker,
+    /// shares instead of lots.
+    async fn get_stop_orders(&self, instrument: Option<&str>) -> Result<Vec<StopOrderView>> {
+        self.rate_limiter.acquire_with_backoff(3, 100).await?;
+
+        use t_invest_sdk::api::*;
+        let req = GetStopOrdersRequest {
+            account_id: self.account_id.clone(),
+            status: StopOrderStatusOption::StopOrderStatusAll as i32,
+            from: None,
+            to: None,
+        };
+        let stops = self
+            .sdk
+            .stop_orders()
+            .get_stop_orders(req)
+            .await?
+            .into_inner()
+            .stop_orders;
+
+        let want = instrument.map(bare_ticker);
+        let mut views = Vec::with_capacity(stops.len());
+        for stop in &stops {
+            let ticker = if stop.ticker.is_empty() {
+                self.resolve_ticker(&stop.figi).await.unwrap_or_default()
+            } else {
+                stop.ticker.clone()
+            };
+            if let Some(want) = want
+                && !ticker.eq_ignore_ascii_case(want)
+            {
+                continue;
+            }
+            let lot = self
+                .resolve_instrument_specs(&ticker)
+                .await
+                .map(|specs| specs.lot_size)
+                .unwrap_or_else(|e| {
+                    log::warn!(
+                        "Stop order {}: lot size for '{ticker}' unknown ({e})",
+                        stop.stop_order_id
+                    );
+                    1
+                });
+            views.push(stop_order_view(stop, &ticker, lot));
+        }
+        Ok(views)
+    }
+
+    /// Stop orders are a separate service on T-Invest: `cancel_order` cannot
+    /// reach them, which left the sibling of a fired stop live.
+    async fn cancel_stop_order(&self, stop_order_id: &str) -> Result<()> {
+        use t_invest_sdk::api::CancelStopOrderRequest;
+        let req = CancelStopOrderRequest {
+            account_id: self.account_id.clone(),
+            stop_order_id: stop_order_id.to_string(),
+        };
+        self.sdk.stop_orders().cancel_stop_order(req).await?;
+        Ok(())
     }
 
     /// Ask the exchange directly. Scanning `get_orders` (active orders only)

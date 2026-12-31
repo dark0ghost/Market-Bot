@@ -1,9 +1,13 @@
+use crate::state::JsonStateFile;
 use chrono::{DateTime, Utc};
 use mb_core::PositionView;
 use mb_decision::agent::{Action, DecisionMemory};
+use serde::{Deserialize, Serialize};
 use std::sync::{Arc, RwLock};
 
-#[derive(Debug, Clone)]
+/// An open position as the tracker holds it. Serialized as it is: after a
+/// restart the positions come back from the state file with their stop ids.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrackedPosition {
     pub ticker: String,
     pub entry_price: f64,
@@ -45,6 +49,13 @@ pub enum ExitReason {
 pub struct PositionTracker {
     positions: Vec<TrackedPosition>,
     memory: Option<Arc<RwLock<DecisionMemory>>>,
+    /// Where `positions` are mirrored after every change, so that a restart
+    /// finds the open positions and their stop ids again.
+    state: Option<JsonStateFile>,
+    /// Tickers the last [`Self::sync`] adopted from the broker.
+    adopted: Vec<String>,
+    /// Stop orders of the positions the last [`Self::sync`] dropped.
+    orphaned_stops: Vec<String>,
 }
 
 impl PositionTracker {
@@ -52,7 +63,76 @@ impl PositionTracker {
         PositionTracker {
             positions: Vec::new(),
             memory,
+            state: None,
+            adopted: Vec::new(),
+            orphaned_stops: Vec::new(),
         }
+    }
+
+    /// Track positions and mirror them to `file`, starting from what it holds.
+    ///
+    /// After a restart the open positions come back with their stop ids and
+    /// exit levels. The broker stays the source of truth: the first
+    /// [`Self::sync`] drops the ones it no longer holds.
+    pub fn with_state_file(
+        memory: Option<Arc<RwLock<DecisionMemory>>>,
+        file: JsonStateFile,
+    ) -> Self {
+        let mut tracker = Self::new(memory);
+        match file.load::<Vec<TrackedPosition>>() {
+            Ok(Some(positions)) => {
+                log::info!(
+                    "PositionTracker: restored {} position(s) from {}",
+                    positions.len(),
+                    file.path().display()
+                );
+                tracker.positions = positions;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                log::warn!("PositionTracker: state file not read, starting without it: {e:#}")
+            }
+        }
+        tracker.state = Some(file);
+        tracker
+    }
+
+    /// Write `positions` to the state file, when there is one. A failed write
+    /// only warns: tracking goes on in RAM, as it did before the file existed.
+    fn publish(&self) {
+        let Some(file) = &self.state else {
+            return;
+        };
+        if let Err(e) = file.save(&self.positions) {
+            log::warn!("PositionTracker: state not written: {e:#}");
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push(
+        &mut self,
+        ticker: &str,
+        entry_price: f64,
+        quantity: f64,
+        action: Action,
+        stop_loss: Option<f64>,
+        take_profit: Option<f64>,
+        pending: bool,
+        entry_order_id: Option<String>,
+    ) {
+        self.positions.push(TrackedPosition {
+            ticker: ticker.to_string(),
+            entry_price,
+            quantity,
+            action,
+            stop_loss,
+            take_profit,
+            opened_at: Utc::now(),
+            pending,
+            entry_order_id,
+            stop_order_ids: Vec::new(),
+        });
+        self.publish();
     }
 
     pub fn open(
@@ -64,18 +144,16 @@ impl PositionTracker {
         stop_loss: Option<f64>,
         take_profit: Option<f64>,
     ) {
-        self.positions.push(TrackedPosition {
-            ticker: ticker.to_string(),
+        self.push(
+            ticker,
             entry_price,
             quantity,
             action,
             stop_loss,
             take_profit,
-            opened_at: Utc::now(),
-            pending: false,
-            entry_order_id: None,
-            stop_order_ids: Vec::new(),
-        });
+            false,
+            None,
+        );
     }
 
     /// Track an entry whose fill is not confirmed: no broker stops were placed,
@@ -92,18 +170,16 @@ impl PositionTracker {
         take_profit: Option<f64>,
         entry_order_id: String,
     ) {
-        self.open(
+        self.push(
             ticker,
             entry_price,
             quantity,
             action,
             stop_loss,
             take_profit,
+            true,
+            Some(entry_order_id),
         );
-        if let Some(pos) = self.positions.last_mut() {
-            pos.pending = true;
-            pos.entry_order_id = Some(entry_order_id);
-        }
     }
 
     /// Entries accepted but not yet confirmed filled.
@@ -117,15 +193,27 @@ impl PositionTracker {
 
     /// The entry order filled: the position is real, the caller places its stops.
     pub fn confirm_fill(&mut self, ticker: &str) {
+        let mut changed = false;
         for pos in self.positions.iter_mut().filter(|p| p.ticker == ticker) {
+            changed |= pos.pending;
             pos.pending = false;
+        }
+        if changed {
+            self.publish();
         }
     }
 
     /// Record broker-side stop ids for a tracked ticker (placed after a confirmed fill).
     pub fn set_stop_orders(&mut self, ticker: &str, ids: Vec<String>) {
+        let mut changed = false;
         for pos in self.positions.iter_mut().filter(|p| p.ticker == ticker) {
-            pos.stop_order_ids = ids.clone();
+            if pos.stop_order_ids != ids {
+                pos.stop_order_ids = ids.clone();
+                changed = true;
+            }
+        }
+        if changed {
+            self.publish();
         }
     }
 
@@ -136,7 +224,23 @@ impl PositionTracker {
         for pos in self.positions.iter_mut().filter(|p| p.ticker == ticker) {
             ids.append(&mut pos.stop_order_ids);
         }
+        if !ids.is_empty() {
+            self.publish();
+        }
         ids
+    }
+
+    /// Tickers the last [`Self::sync`] adopted from the broker: positions it
+    /// holds that were not tracked, and so have no stop ids of their own yet.
+    pub fn take_adopted(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.adopted)
+    }
+
+    /// Stop orders of the positions the last [`Self::sync`] dropped because the
+    /// broker no longer holds them: one stop fired, and the others are still
+    /// live on shares the account no longer has.
+    pub fn take_orphaned_stops(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.orphaned_stops)
     }
 
     /// Earliest open time among tracked positions on `ticker`.
@@ -213,6 +317,9 @@ impl PositionTracker {
         for i in to_remove.into_iter().rev() {
             self.positions.swap_remove(i);
         }
+        if !closed.is_empty() {
+            self.publish();
+        }
 
         closed
     }
@@ -234,6 +341,7 @@ impl PositionTracker {
             return false;
         }
         self.record_close(ticker, exit_price);
+        self.publish();
         true
     }
 
@@ -247,11 +355,14 @@ impl PositionTracker {
     ///
     /// Adopted positions get no SL/TP — the intent behind them is unknown — so
     /// they block new entries on that ticker without inventing exit levels.
+    /// Their tickers are kept for [`Self::take_adopted`], so the caller can look
+    /// up the broker stops that already protect them.
     /// Pending entries are left alone: the order may still be working, and
     /// [`Self::confirm_fill`] owns that transition.
     ///
     /// Returns the tickers dropped because the broker no longer holds them.
     pub fn sync(&mut self, broker_positions: &[PositionView]) -> Vec<String> {
+        self.adopted.clear();
         // A broker that keys positions by uid (rather than ticker) matches
         // nothing here, and dropping on a key-format mismatch would erase every
         // real position and let the bot re-buy it. Only reconcile when the keys
@@ -273,7 +384,7 @@ impl PositionTracker {
 
         let mut removed = Vec::new();
         let mut keep = Vec::with_capacity(self.positions.len());
-        for pos in std::mem::take(&mut self.positions) {
+        for mut pos in std::mem::take(&mut self.positions) {
             if pos.pending {
                 keep.push(pos);
                 continue;
@@ -291,6 +402,9 @@ impl PositionTracker {
                     .filter(|p| *p > 0.0)
                     .unwrap_or(pos.entry_price);
                 self.record_close(&pos.ticker, exit);
+                // One of its stops fired. The others are live on shares that
+                // are gone; the caller cancels them.
+                self.orphaned_stops.append(&mut pos.stop_order_ids);
                 removed.push(pos.ticker);
             }
         }
@@ -305,6 +419,7 @@ impl PositionTracker {
                 p.instrument,
                 p.quantity
             );
+            self.adopted.push(p.instrument.clone());
             self.positions.push(TrackedPosition {
                 ticker: p.instrument.clone(),
                 entry_price: p.average_price,
@@ -323,6 +438,9 @@ impl PositionTracker {
                 stop_order_ids: Vec::new(),
             });
         }
+        if !removed.is_empty() || !self.adopted.is_empty() {
+            self.publish();
+        }
         removed
     }
 
@@ -331,7 +449,11 @@ impl PositionTracker {
     pub fn abandon(&mut self, ticker: &str) -> bool {
         let before = self.positions.len();
         self.positions.retain(|p| p.ticker != ticker);
-        self.positions.len() != before
+        let abandoned = self.positions.len() != before;
+        if abandoned {
+            self.publish();
+        }
+        abandoned
     }
 
     fn record_close(&self, ticker: &str, exit_price: f64) {
@@ -573,5 +695,112 @@ mod tests {
         assert_eq!(closed[0].quantity, 12.0);
         assert_eq!(closed[0].action, Action::Buy);
         assert_eq!(closed[0].reason, ExitReason::StopLoss);
+    }
+
+    /// A private directory per test, removed when the guard drops.
+    struct Scratch(std::path::PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "mb-tracker-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            Scratch(dir)
+        }
+
+        fn file(&self) -> JsonStateFile {
+            JsonStateFile::new(self.0.join("positions.json"))
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn held(ticker: &str, quantity: i32) -> PositionView {
+        PositionView {
+            instrument: ticker.to_string(),
+            quantity,
+            average_price: 285.0,
+            current_price: 290.0,
+            pnl: 0.0,
+            pnl_pct: 0.0,
+            total_value: 0.0,
+        }
+    }
+
+    #[test]
+    fn positions_come_back_from_the_state_file_with_their_stop_ids() {
+        let scratch = Scratch::new();
+        let mut before = PositionTracker::with_state_file(None, scratch.file());
+        before.open("SBER", 285.0, 10.0, Action::Buy, Some(270.0), Some(300.0));
+        before.set_stop_orders("SBER", vec!["sl-1".into(), "tp-1".into()]);
+        before.open("GAZP", 130.0, 5.0, Action::Sell, None, None);
+
+        // A restart: a new tracker on the same file.
+        let mut after = PositionTracker::with_state_file(None, scratch.file());
+        assert_eq!(after.positions().len(), 2);
+        assert_eq!(
+            after.take_stop_orders("SBER"),
+            vec!["sl-1".to_string(), "tp-1".to_string()]
+        );
+        // The levels came back too, so the wick check still guards the position.
+        let closed = after.check_candle("SBER", 290.0, 269.0, 280.0);
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].reason, ExitReason::StopLoss);
+    }
+
+    #[test]
+    fn sync_hands_over_the_stops_of_a_position_the_broker_no_longer_holds() {
+        let mut tracker = make_tracker();
+        tracker.open("SBER", 285.0, 10.0, Action::Buy, Some(270.0), Some(300.0));
+        tracker.set_stop_orders("SBER", vec!["sl-1".into(), "tp-1".into()]);
+
+        // The broker's stop fired while the bot looked elsewhere.
+        let dropped = tracker.sync(&[]);
+        assert_eq!(dropped, vec!["SBER".to_string()]);
+        assert_eq!(
+            tracker.take_orphaned_stops(),
+            vec!["sl-1".to_string(), "tp-1".to_string()],
+            "the caller needs both ids: the one that fired will refuse, its sibling must go"
+        );
+        assert!(tracker.take_orphaned_stops().is_empty(), "reported once");
+    }
+
+    #[test]
+    fn sync_reports_the_positions_it_adopted() {
+        let mut tracker = make_tracker();
+        let sber = held("SBER", 10);
+        assert!(tracker.sync(std::slice::from_ref(&sber)).is_empty());
+        assert_eq!(tracker.take_adopted(), vec!["SBER".to_string()]);
+        // Nothing new on the next pass.
+        tracker.sync(std::slice::from_ref(&sber));
+        assert!(tracker.take_adopted().is_empty());
+    }
+
+    #[test]
+    fn an_unreadable_state_file_starts_empty() {
+        let scratch = Scratch::new();
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        std::fs::write(scratch.0.join("positions.json"), b"{ not json").unwrap();
+        let tracker = PositionTracker::with_state_file(None, scratch.file());
+        assert!(tracker.positions().is_empty());
+    }
+
+    #[test]
+    fn a_dropped_restored_position_is_gone_from_the_state_file_too() {
+        let scratch = Scratch::new();
+        let mut before = PositionTracker::with_state_file(None, scratch.file());
+        before.open("SBER", 285.0, 10.0, Action::Buy, Some(270.0), Some(300.0));
+        let mut after = PositionTracker::with_state_file(None, scratch.file());
+        after.sync(&[]);
+        // A third start finds nothing to restore.
+        let again = PositionTracker::with_state_file(None, scratch.file());
+        assert!(again.positions().is_empty());
     }
 }

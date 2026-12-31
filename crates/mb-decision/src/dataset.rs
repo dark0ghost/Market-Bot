@@ -41,6 +41,9 @@ pub struct DatasetRecord {
     pub successful: Option<bool>,
     #[serde(default)]
     pub research_text: Option<String>,
+    /// When the signal snapshot was computed (unix seconds), when one was used.
+    #[serde(default)]
+    pub signal_computed_at: Option<u64>,
 }
 
 impl DatasetRecord {
@@ -59,6 +62,7 @@ impl DatasetRecord {
             provider: record.provider.clone(),
             successful: record.successful,
             research_text: record.research_text.clone(),
+            signal_computed_at: record.signal_computed_at,
         }
     }
 }

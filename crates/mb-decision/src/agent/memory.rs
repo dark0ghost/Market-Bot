@@ -24,6 +24,10 @@ pub struct DecisionRecord {
     /// records written before the field existed or made without research.
     #[serde(default)]
     pub research_text: Option<String>,
+    /// When the signal snapshot the decision was made with was computed
+    /// (unix seconds); `None` when the decision used no snapshot.
+    #[serde(default)]
+    pub signal_computed_at: Option<u64>,
 }
 
 impl DecisionRecord {
@@ -55,12 +59,19 @@ impl DecisionRecord {
             provider: provider.to_string(),
             successful: None,
             research_text: None,
+            signal_computed_at: None,
         }
     }
 
     /// Attach the research body the decision was made with.
     pub fn with_research_text(mut self, text: Option<String>) -> Self {
         self.research_text = text;
+        self
+    }
+
+    /// Attach the freshness timestamp of the signal snapshot used.
+    pub fn with_signal_computed_at(mut self, computed_at: Option<u64>) -> Self {
+        self.signal_computed_at = computed_at;
         self
     }
 

@@ -449,6 +449,8 @@ The pipeline script (`training/pipeline.sh`) runs:
 | **Broker trait** | `mb_core::traits::Broker` |
 | **Config** | `trader-bot/config/account.json` loaded via serde JSON |
 | **AI inputs** | Only `strategy = "ai"` may call news, fundamentals, research or an LLM. `StrategyType::uses_ai_inputs` is the single source of truth; `TradingConfig::validate` rejects the AI flags on any other strategy |
+| **Restart state** | Each account mirrors its open positions, stop ids, grid books and the daily-loss anchor under `state_dir` (`data/state/<account>/`). `Broker::get_stop_orders`/`cancel_stop_order` recover and cancel them; `grid_config.restart` decides the fate of orders outside the grid's book |
+| **Timeouts & cycles** | Every external call is bounded (`TimedBroker` / `broker_timeout_secs`, `OllamaProvider::with_timeout`, HTTP clients). The fast tick never fetches news/research/LLM inputs for `ai`: the slow pass (`run_slow_pass`) writes `SignalSnapshot`s into a `SignalStore`, the tick reads them and ignores snapshots older than `signal_max_age_secs` |
 
 ## Plugin Manifests
 

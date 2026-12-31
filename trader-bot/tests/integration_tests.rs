@@ -63,6 +63,7 @@ fn test_grid_strategy_integration() {
         grid_levels: 11,
         order_size: 10,
         grid_ratio: 0.5,
+        restart: Default::default(),
     };
 
     let strategy = GridStrategy::new(config);

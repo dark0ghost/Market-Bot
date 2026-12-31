@@ -215,6 +215,20 @@ pub struct OrderResponse {
     pub commission: f64,
 }
 
+/// A broker-side stop order as listed by [`crate::traits::Broker::get_stop_orders`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct StopOrderView {
+    /// Id `place_stop_order` returned; `cancel_stop_order` takes it back.
+    pub stop_order_id: String,
+    pub instrument: String,
+    /// Direction of the order the stop triggers.
+    pub action: OrderAction,
+    pub quantity: i32,
+    pub stop_price: f64,
+    /// Still waiting for its trigger, as opposed to executed, cancelled or expired.
+    pub working: bool,
+}
+
 // ─── Portfolio Types ─────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

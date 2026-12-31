@@ -1,11 +1,26 @@
 use crate::grid::{GridLevel, GridState, GridStrategy, OrderSide};
 use anyhow::Result;
 use log::{error, info, warn};
-use mb_config::RiskManagementConfig;
+use mb_config::{GridRestart, RiskManagementConfig};
 use mb_core::{OrderAction, OrderStatus};
 use mb_execution::position_manager::{AccountSnapshot, OrderResult, PositionManager};
 use mb_execution::risk_gate::{self, PreTradeCheck, PreTradeInput};
+use serde::{Deserialize, Serialize};
 use t_invest_sdk::TInvestSdk;
+
+/// What one grid keeps between runs (plan 09, stage A): the live broker order
+/// per level, the grid state and the daily-loss anchor. The bot mirrors it to
+/// a [`mb_execution::JsonStateFile`] after every change and hands it back to
+/// [`GridExecutor::restore`] on a restart.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GridBook {
+    /// Level index → live broker order id.
+    pub level_order_ids: std::collections::HashMap<u32, String>,
+    /// `None` once the grid was stopped: there is nothing left to resume.
+    pub state: Option<GridState>,
+    /// (MSK date, equity at first reading of that day) — the daily-loss baseline.
+    pub day_start: Option<(chrono::NaiveDate, f64)>,
+}
 
 /// Grid order placement result
 #[derive(Debug, Clone)]
@@ -31,6 +46,8 @@ pub struct GridExecutor {
     /// (MSK date, equity at first reading of that day) — the daily-loss baseline,
     /// same contract as the AI loop's `AccountRuntime.day_start`.
     day_start: Option<(chrono::NaiveDate, f64)>,
+    /// The book came from a previous run.
+    restored: bool,
 }
 
 /// Notional value of one grid order. `order_size` is in lots, so it is scaled
@@ -38,6 +55,30 @@ pub struct GridExecutor {
 /// understate the cash it consumes tenfold and let the reserve check pass.
 fn level_order_value(order_size_lots: u32, lot_size: i32, price: f64) -> f64 {
     order_size_lots as f64 * lot_size.max(1) as f64 * price
+}
+
+/// Alive at the broker: waiting to fill, in whole or in part.
+fn is_working(status: &OrderStatus) -> bool {
+    matches!(
+        status,
+        OrderStatus::New | OrderStatus::PartiallyFilled | OrderStatus::Pending
+    )
+}
+
+/// The working orders on `figi` that no entry of `book` accounts for. Such an
+/// order keeps no level of the grid: it is what a crashed run left behind, or
+/// what somebody placed by hand.
+fn untracked_orders(
+    orders: &[OrderResult],
+    figi: &str,
+    book: &std::collections::HashMap<u32, String>,
+) -> Vec<String> {
+    orders
+        .iter()
+        .filter(|o| o.figi == figi && is_working(&o.status))
+        .map(|o| o.order_id.clone())
+        .filter(|id| !book.values().any(|known| known == id))
+        .collect()
 }
 
 /// Levels whose broker order is no longer working, i.e. filled (or gone).
@@ -52,12 +93,7 @@ fn filled_levels(
 ) -> Vec<(u32, String)> {
     let live: std::collections::HashSet<&str> = orders
         .iter()
-        .filter(|o| {
-            matches!(
-                o.status,
-                OrderStatus::New | OrderStatus::PartiallyFilled | OrderStatus::Pending
-            )
-        })
+        .filter(|o| is_working(&o.status))
         .map(|o| o.order_id.as_str())
         .collect();
 
@@ -146,6 +182,7 @@ impl GridExecutor {
             level_order_ids: std::collections::HashMap::new(),
             risk: None,
             day_start: None,
+            restored: false,
         }
     }
 
@@ -153,6 +190,95 @@ impl GridExecutor {
     pub fn with_risk(mut self, risk: Option<RiskManagementConfig>) -> Self {
         self.risk = risk;
         self
+    }
+
+    /// Take over the book of a previous run: live orders by level, the grid
+    /// state, the daily-loss anchor. Called once, before the first tick.
+    ///
+    /// A resumed grid is not initialized again. Its first rebalance finds the
+    /// orders that filled while the bot was down and places the opposite order
+    /// for each; a fresh grid beside that inventory would leave it without a
+    /// take-profit. A book with `state: None` is a grid that was stopped:
+    /// there is nothing to resume, and the day's anchor still applies.
+    pub fn restore(&mut self, book: GridBook) {
+        info!(
+            "Grid {}: resumed {} live order(s)",
+            self.figi,
+            book.level_order_ids.len()
+        );
+        self.level_order_ids = book.level_order_ids;
+        self.grid_state = book.state;
+        self.day_start = book.day_start;
+        self.restored = self.grid_state.is_some();
+    }
+
+    /// What the grid holds right now, for the bot to write to the state file.
+    pub fn book(&self) -> GridBook {
+        GridBook {
+            level_order_ids: self.level_order_ids.clone(),
+            state: self.grid_state.clone(),
+            day_start: self.day_start,
+        }
+    }
+
+    /// Whether the book came from a previous run, so the grid continues instead
+    /// of being initialized.
+    pub fn is_restored(&self) -> bool {
+        self.restored
+    }
+
+    /// The account's risk limits every grid order is gated with; `None` leaves
+    /// only the structural check.
+    pub fn risk_limits(&self) -> Option<&RiskManagementConfig> {
+        self.risk.as_ref()
+    }
+
+    /// The live broker order of `level_index`, when it has one.
+    pub fn order_id_at(&self, level_index: u32) -> Option<&str> {
+        self.level_order_ids.get(&level_index).map(String::as_str)
+    }
+
+    /// Deal with the working orders on this instrument that the grid has no
+    /// record of. Called once before a grid is initialized: they can only be
+    /// what a crashed run left behind (no state file), and a new grid on top of
+    /// them would double the exposure.
+    ///
+    /// [`GridRestart::Cancel`] removes them, naming each one. [`GridRestart::Keep`]
+    /// leaves them alone and says so. Returns how many were cancelled.
+    pub async fn clear_untracked_orders(&mut self, restart: GridRestart) -> Result<usize> {
+        let orders = self.position_manager.get_orders().await?;
+        let untracked = untracked_orders(&orders, &self.figi, &self.level_order_ids);
+        if untracked.is_empty() {
+            return Ok(0);
+        }
+        if restart == GridRestart::Keep {
+            warn!(
+                "Grid {}: {} working order(s) on the instrument are not in the grid's book \
+                 and were left alone: {:?}",
+                self.figi,
+                untracked.len(),
+                untracked
+            );
+            return Ok(0);
+        }
+        let mut cancelled = 0;
+        for id in &untracked {
+            match self.position_manager.cancel_order(id).await {
+                Ok(()) => {
+                    warn!(
+                        "Grid {}: cancelled order {id}: no state file accounted for it",
+                        self.figi
+                    );
+                    cancelled += 1;
+                }
+                Err(e) => error!(
+                    "Grid {}: working order {id} is in no book and could not be cancelled ({e}) \
+                     - the grid is initialized beside it",
+                    self.figi
+                ),
+            }
+        }
+        Ok(cancelled)
     }
 
     /// Initialize order grid
@@ -455,6 +581,7 @@ impl GridExecutor {
         }
         self.level_order_ids.clear();
         self.grid_state = None;
+        self.restored = false;
         info!("Grid stopped, cancelled {} orders", cancelled);
 
         Ok(())
@@ -475,6 +602,7 @@ mod tests {
     use super::*;
     use mb_config::GridConfig;
     use mb_core::OrderStatus;
+    use mb_execution::JsonStateFile;
 
     #[test]
     fn test_rebalance_result_debug() {
@@ -594,6 +722,7 @@ mod tests {
             grid_levels: 11,
             order_size: 10,
             grid_ratio: 0.5,
+            restart: Default::default(),
         };
 
         let strategy = GridStrategy::new(config);
@@ -625,6 +754,7 @@ mod tests {
             grid_levels: 11,
             order_size: 10,
             grid_ratio: 0.5,
+            restart: Default::default(),
         };
 
         let strategy = GridStrategy::new(config);
@@ -912,6 +1042,7 @@ mod tests {
             grid_levels: 11, // step 10: 100, 110, ..., 200
             order_size: 10,
             grid_ratio: 0.5, // 5 buy levels below, 6 sell levels above
+            restart: Default::default(),
         };
         let strategy = GridStrategy::new(config);
         let levels = strategy.calculate_grid_levels();
@@ -954,6 +1085,7 @@ mod tests {
             grid_levels: 11,
             order_size: 10,
             grid_ratio: 0.5,
+            restart: Default::default(),
         };
         let strategy = GridStrategy::new(config);
         let state = GridState {
@@ -975,6 +1107,136 @@ mod tests {
         assert!(
             !strategy.needs_rebalance(&state, 152.0, 0.5),
             "inside bounds with a small move → no rebalance"
+        );
+    }
+
+    // ── Restart state (plan 09, stage A) ──────────────────────────────
+
+    const FIGI: &str = "BBG004730N88";
+
+    /// A private directory per test, removed when the guard drops.
+    struct Scratch(std::path::PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "mb-grid-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            Scratch(dir)
+        }
+
+        fn file(&self) -> JsonStateFile {
+            JsonStateFile::new(self.0.join("grid.json"))
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn running_state() -> GridState {
+        GridState {
+            ticker: "SBER".to_string(),
+            figi: FIGI.to_string(),
+            levels: vec![],
+            active_orders: vec![3, 1004],
+            filled_orders: vec![4],
+            current_price: 150.0,
+        }
+    }
+
+    #[test]
+    fn grid_book_round_trips_through_the_state_file() {
+        let scratch = Scratch::new();
+        let anchor_day = chrono::NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
+        let book = GridBook {
+            level_order_ids: std::collections::HashMap::from([
+                (3, "o-buy".to_string()),
+                (1004, "o-sell".to_string()),
+            ]),
+            state: Some(running_state()),
+            day_start: Some((anchor_day, 100_000.0)),
+        };
+        scratch.file().save(&book).unwrap();
+
+        let loaded: GridBook = scratch.file().load().unwrap().expect("book");
+        assert_eq!(loaded.level_order_ids, book.level_order_ids);
+        assert_eq!(loaded.day_start, book.day_start);
+        assert_eq!(
+            loaded
+                .state
+                .map(|s| (s.active_orders.clone(), s.filled_orders.clone())),
+            book.state
+                .map(|s| (s.active_orders.clone(), s.filled_orders.clone()))
+        );
+        // The anchor kept the day's baseline: the loss since the open still counts.
+        let mut day = loaded.day_start;
+        assert_eq!(
+            risk_gate::daily_pnl(&mut day, anchor_day, 95_000.0),
+            (-5_000.0, 100_000.0)
+        );
+    }
+
+    #[test]
+    fn a_stopped_book_is_not_resumed() {
+        let scratch = Scratch::new();
+        let book = GridBook {
+            level_order_ids: std::collections::HashMap::new(),
+            state: None,
+            day_start: Some((
+                chrono::NaiveDate::from_ymd_opt(2026, 12, 31).unwrap(),
+                100_000.0,
+            )),
+        };
+        scratch.file().save(&book).unwrap();
+
+        let loaded: GridBook = scratch.file().load().unwrap().expect("book");
+        assert!(
+            loaded.state.is_none(),
+            "a stopped grid has nothing to resume"
+        );
+        // Its anchor still applies to the restarted day.
+        assert_eq!(loaded.day_start, book.day_start);
+    }
+
+    #[test]
+    fn an_unreadable_book_starts_a_new_grid() {
+        let scratch = Scratch::new();
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        std::fs::write(scratch.0.join("grid.json"), b"{ not json").unwrap();
+        let err = scratch.file().load::<GridBook>().unwrap_err();
+        assert!(err.to_string().contains("parse state"), "{err:#}");
+    }
+
+    #[test]
+    fn untracked_orders_are_the_working_ones_outside_the_book() {
+        let mut book = std::collections::HashMap::new();
+        book.insert(3, "ours".to_string());
+        let on_instrument = |id: &str, status: OrderStatus| {
+            let mut o = order(id, status);
+            o.figi = FIGI.to_string();
+            o
+        };
+        let orders = vec![
+            on_instrument("ours", OrderStatus::New),
+            on_instrument("leftover", OrderStatus::PartiallyFilled),
+            on_instrument("filled-while-down", OrderStatus::Filled),
+            order("other-instrument", OrderStatus::New),
+        ];
+        assert_eq!(
+            untracked_orders(&orders, FIGI, &book),
+            vec!["leftover".to_string()],
+            "only a working order on this instrument that the book does not know"
+        );
+        assert_eq!(
+            untracked_orders(&orders, FIGI, &std::collections::HashMap::new()),
+            vec!["ours".to_string(), "leftover".to_string()],
+            "a grid without a book knows none of them"
         );
     }
 }

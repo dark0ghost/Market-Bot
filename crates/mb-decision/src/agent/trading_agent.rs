@@ -66,6 +66,10 @@ pub struct TradingDecision {
     /// a record without its context cannot be replayed for regression).
     #[serde(default)]
     pub research_text: Option<String>,
+    /// When the signal snapshot this decision was made with was computed
+    /// (unix seconds); stamped by the account tick, `None` without a snapshot.
+    #[serde(default)]
+    pub signal_computed_at: Option<u64>,
 }
 
 /// Action type
@@ -327,6 +331,7 @@ impl TradingAgent {
             order_type: OrderType::Limit,
             fixed_quantity: None,
             research_text,
+            signal_computed_at: None,
             ticker: context.ticker,
             action,
             confidence,
@@ -459,7 +464,8 @@ impl TradingAgent {
             &decision.rationale,
             provider,
         )
-        .with_research_text(decision.research_text.clone());
+        .with_research_text(decision.research_text.clone())
+        .with_signal_computed_at(decision.signal_computed_at);
         let save_handle = {
             if let Ok(mut memory) = self.memory.write() {
                 memory.push_in_memory(record.clone());
@@ -703,6 +709,7 @@ impl TradingAgent {
             order_type: OrderType::Limit,
             fixed_quantity: None,
             research_text,
+            signal_computed_at: None,
             ticker: context.ticker.clone(),
             action,
             confidence,

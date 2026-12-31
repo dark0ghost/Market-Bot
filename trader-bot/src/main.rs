@@ -25,6 +25,7 @@ use runtime::account_runner::{
 };
 use runtime::broker_setup::{AccountBroker, init_broker};
 use runtime::strategy_setup::create_strategy;
+use runtime::timed_broker::TimedBroker;
 
 /// Research report storage per plan 08 stage 0: `[perplexica].research_dir`
 /// wins, otherwise the directory of the first account's `memory_path`.
@@ -256,7 +257,13 @@ async fn main() -> Result<()> {
     // ── 2. LLM ────────────────────────────────────────────────────────
     let llm_config = config.llm_config.as_ref();
     let ollama = if let Some(c) = llm_config {
-        OllamaProvider::new(c.model.clone(), c.host.clone(), c.port)
+        // Bounded: a hung Ollama must not stall the tick forever.
+        OllamaProvider::with_timeout(
+            c.model.clone(),
+            c.host.clone(),
+            c.port,
+            std::time::Duration::from_secs(c.timeout_secs),
+        )
     } else {
         OllamaProvider::default()
     };
@@ -272,43 +279,51 @@ async fn main() -> Result<()> {
     }
 
     // ── 3. Analysis services ──────────────────────────────────────────
-    let news_analyzer = NewsAnalyzer::new(vec![
+    let news_analyzer = Arc::new(NewsAnalyzer::new(vec![
         "interfax".to_string(),
         "vedomosti_finance".to_string(),
         "tass".to_string(),
         "prime".to_string(),
         "rbc".to_string(),
-    ]);
+    ]));
     let technical_analyzer = TechnicalAnalyzer::new();
-    let fundamental_data = FundamentalDataService::new();
+    let fundamental_data = Arc::new(FundamentalDataService::new());
 
-    let first_ai_config = config
-        .accounts
-        .first()
-        .and_then(|a| a.strategy.parameters.ai_config.as_ref());
-    let use_finbert = first_ai_config.map(|c| c.use_finbert).unwrap_or(false);
-    let use_perplexica = first_ai_config.map(|c| c.use_perplexica).unwrap_or(false);
+    // `use_finbert` and `use_perplexica` are per-account (plan 09, stage B):
+    // a service is built when any account that reads AI inputs asked for it,
+    // and each account uses it only when its own flag is on.
+    let any_ai_flag = |pick: fn(&config::AiConfig) -> bool| {
+        config.accounts.iter().any(|a| {
+            a.strategy.strategy.uses_ai_inputs()
+                && a.strategy.parameters.ai_config.as_ref().is_some_and(pick)
+        })
+    };
+    let use_finbert = any_ai_flag(|c| c.use_finbert);
+    let use_perplexica = any_ai_flag(|c| c.use_perplexica);
+    // Fallback sentiment (Ollama LLM); FinBERT is built only when requested.
+    let llm_sentiment: Arc<dyn NewsSentimentAnalyzer> =
+        Arc::new(NewsLlmService::new(ollama.clone()));
     // The ONNX session is kept alongside the trait object: the supervisor
     // ensemble's FinBertPredictor needs it directly, not behind the
     // NewsSentimentAnalyzer trait.
-    let (news_analyzer_service, finbert_inference): (
-        Arc<dyn NewsSentimentAnalyzer>,
+    let (finbert_sentiment, finbert_inference): (
+        Option<Arc<dyn NewsSentimentAnalyzer>>,
         Option<Arc<FinBertInference>>,
     ) = if use_finbert {
-        log::info!("News sentiment: FinBERT");
+        log::info!("News sentiment: FinBERT (opt-in accounts)");
         match FinBertSentimentService::new("models/finbert") {
             Ok(fb) => {
                 let inference = fb.inference();
-                (Arc::new(fb), Some(inference))
+                (Some(Arc::new(fb)), Some(inference))
             }
             Err(e) => {
                 log::warn!("Failed to init FinBERT ({}), falling back to Ollama", e);
-                (Arc::new(NewsLlmService::new(ollama.clone())), None)
+                (None, None)
             }
         }
     } else {
         log::info!("News sentiment: Ollama LLM");
-        (Arc::new(NewsLlmService::new(ollama.clone())), None)
+        (None, None)
     };
 
     // One metrics registry shared by the legacy agent and the graph runner.
@@ -463,7 +478,43 @@ async fn main() -> Result<()> {
             None => None,
         };
 
+    // ── 3c. Signal snapshots (plan 09, stage B) ───────────────────────
+    // The slow pass writes snapshots here, the fast tick reads them. Redis
+    // when the research graph already runs on it, in-process otherwise.
+    let signal_max_age = std::time::Duration::from_secs(config.signal_max_age_secs.max(1));
+    let signal_store: Arc<dyn mb_research::SignalStore> =
+        match config.research.as_ref().filter(|r| r.enabled) {
+            Some(r) => {
+                match mb_research::RedisSignalStore::connect(&r.redis_url, signal_max_age).await {
+                    Ok(store) => {
+                        log::info!("Signal snapshots: Redis at {}", r.redis_url);
+                        Arc::new(store)
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "Signal snapshots: Redis unavailable ({e}) - using in-process store"
+                        );
+                        Arc::new(mb_research::MemorySignalStore::new())
+                    }
+                }
+            }
+            None => Arc::new(mb_research::MemorySignalStore::new()),
+        };
+    let slow_services = runtime::slow_pass::SlowServices {
+        news_analyzer: news_analyzer.clone(),
+        news_sentiment: llm_sentiment.clone(),
+        finbert_sentiment: finbert_sentiment.clone(),
+        fundamental_data: fundamental_data.clone(),
+        research: research_agent.clone(),
+        graph_researcher: graph_researcher.clone(),
+        signal_store: signal_store.clone(),
+    };
+
     // ── 4. Init per-account brokers ───────────────────────────────────
+    // Every broker call is bounded: a hung broker must not stall the tick
+    // forever (plan 09, stage B). A timed-out call is an error and the callers
+    // fail closed; reconciliation at the next tick re-notices the broker.
+    let broker_timeout = std::time::Duration::from_secs(config.broker_timeout_secs.max(1));
     let mut account_brokers: Vec<(&config::AccountConfig, AccountBroker)> = Vec::new();
     for account in &config.accounts {
         let aid = account.account_id.as_deref().unwrap_or("");
@@ -482,6 +533,10 @@ async fn main() -> Result<()> {
                     account.broker,
                     ab.sdk.is_some()
                 );
+                let ab = AccountBroker {
+                    broker: Arc::new(TimedBroker::new(ab.broker.clone(), broker_timeout)),
+                    sdk: ab.sdk,
+                };
                 account_brokers.push((account, ab));
             }
             Err(e) => log::error!("Failed to init broker for {}: {}", aid, e),
@@ -595,6 +650,8 @@ async fn main() -> Result<()> {
             analysis: analysis_feed.clone(),
             mode: format!("{:?}", config.mode).to_lowercase(),
             research_metrics: Some(research_metrics.clone()),
+            signals: Some(signal_store.clone()),
+            signal_max_age,
         });
         let port = dash.port;
         let host = dash.host.clone();
@@ -621,9 +678,10 @@ async fn main() -> Result<()> {
     // ── 8. Per-account execution ──────────────────────────────────────
     let services = AiServices {
         technical_analyzer: &technical_analyzer,
-        news_analyzer: &news_analyzer,
-        news_sentiment: news_analyzer_service.as_ref(),
-        fundamental_data: &fundamental_data,
+        news_analyzer: news_analyzer.as_ref(),
+        news_sentiment: llm_sentiment.as_ref(),
+        finbert_sentiment: finbert_sentiment.as_ref(),
+        fundamental_data: fundamental_data.as_ref(),
         ollama: &ollama,
         model_name: &model_name,
         research: research_agent.as_ref(),
@@ -632,6 +690,8 @@ async fn main() -> Result<()> {
         finam_data: finam_data.as_deref(),
         tinvest_data: tinvest_data.as_deref(),
         llm_configured: config.llm_config.is_some(),
+        signal_store: Some(signal_store.as_ref()),
+        signal_max_age,
     };
     // One shutdown watcher for the whole process, fanned out to the account
     // loop and every GridBot. Handles both Ctrl+C and SIGTERM (`docker stop`,
@@ -680,6 +740,7 @@ async fn main() -> Result<()> {
                 account_broker,
                 trading_paused.clone(),
                 shutdown_rx.clone(),
+                &runtime::state::account_state_dir(&config, idx),
             )
             .await
             {
@@ -703,15 +764,34 @@ async fn main() -> Result<()> {
         // Rule-based strategies run in the loop instead of the LLM path;
         // the AI account keeps `None` and uses the agent/supervisor.
         let strategy = rule_strategy_kind(account).map(|_| create_strategy(account, agent.clone()));
+        // Restart state of this account: the open positions with their stop
+        // ids, and the daily-loss anchor. A restart reads both back.
+        let state_dir = runtime::state::account_state_dir(&config, idx);
+        let day_start_file = runtime::state::day_start_file(&state_dir);
+        let day_start = day_start_file
+            .load()
+            .unwrap_or_else(|e| {
+                log::warn!(
+                    "[{}] daily-loss anchor not read, the day starts fresh: {e:#}",
+                    account.account_id.as_deref().unwrap_or("")
+                );
+                None
+            })
+            .flatten();
         ai_accounts.push((
             account,
             account_broker,
             AccountRuntime {
-                tracker: PositionTracker::new(Some(agent.memory.clone())),
+                tracker: PositionTracker::with_state_file(
+                    Some(agent.memory.clone()),
+                    runtime::state::positions_file(&state_dir),
+                ),
                 agent,
                 strategy,
                 supervisor: None,
-                day_start: None,
+                day_start,
+                day_start_file: Some(day_start_file),
+                reconciled: false,
             },
         ));
     }
@@ -730,9 +810,47 @@ async fn main() -> Result<()> {
     if !ai_accounts.is_empty() {
         let mut next_run: std::collections::HashMap<String, tokio::time::Instant> =
             std::collections::HashMap::new();
+        // Slow pass schedule per account, independent of the fast tick.
+        let mut next_slow: std::collections::HashMap<String, tokio::time::Instant> =
+            std::collections::HashMap::new();
+        let mut slow_in_flight: std::collections::HashMap<String, Arc<AtomicBool>> =
+            std::collections::HashMap::new();
         loop {
             for (account, account_broker, rt) in &mut ai_accounts {
                 let aid = account.account_id.clone().unwrap_or_default();
+                let now = tokio::time::Instant::now();
+                // The slow pass runs on its own task and schedule: the fast tick
+                // never waits for news, Perplexica or an LLM (plan 09, stage B).
+                if account.strategy.strategy.uses_ai_inputs() {
+                    let slow_interval =
+                        std::time::Duration::from_secs(config.slow_pass_interval_secs.max(1));
+                    let slow_due = next_slow
+                        .entry(aid.clone())
+                        .or_insert(tokio::time::Instant::now());
+                    if *slow_due <= now {
+                        let in_flight = slow_in_flight
+                            .entry(aid.clone())
+                            .or_insert_with(|| Arc::new(AtomicBool::new(false)));
+                        if !trading_paused.load(std::sync::atomic::Ordering::SeqCst)
+                            && !in_flight.swap(true, std::sync::atomic::Ordering::SeqCst)
+                        {
+                            *slow_due = now + slow_interval;
+                            let svc = slow_services.clone();
+                            let acc: config::AccountConfig = (**account).clone();
+                            let flag = in_flight.clone();
+                            let concurrency = config.slow_pass_concurrency;
+                            tokio::spawn(async move {
+                                let aid = acc.account_id.clone().unwrap_or_default();
+                                if let Err(e) =
+                                    runtime::slow_pass::run_slow_pass(&acc, &svc, concurrency).await
+                                {
+                                    log::error!("[{aid}] slow pass failed: {e:#}");
+                                }
+                                flag.store(false, std::sync::atomic::Ordering::SeqCst);
+                            });
+                        }
+                    }
+                }
                 let interval = std::time::Duration::from_secs(
                     account.strategy.parameters.check_interval.max(1) as u64,
                 );

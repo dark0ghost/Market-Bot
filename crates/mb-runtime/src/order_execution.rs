@@ -225,6 +225,22 @@ async fn place_stop(
     }
 }
 
+/// Cancel stop orders by id. Stops go through their own method: on a broker
+/// with a separate stop service a plain `cancel_order` cannot reach them. The
+/// stop that already fired is expected to refuse, so a failure is only logged;
+/// `context` says which position and why.
+pub(crate) async fn cancel_stops(
+    broker: &Arc<dyn Broker>,
+    stop_order_ids: &[String],
+    context: &str,
+) {
+    for id in stop_order_ids {
+        if let Err(e) = broker.cancel_stop_order(id).await {
+            log::warn!("{context}: stop {id} not cancelled: {e}");
+        }
+    }
+}
+
 /// Close a position the in-memory tracker decided to exit, in the right order:
 /// cancel the sibling stop first, then send the close order — but only if the
 /// broker still holds the shares.
@@ -241,12 +257,7 @@ pub async fn close_position(
 ) -> Result<()> {
     // The sibling stop protects a position that is going away; if it is still
     // live it would trigger later and reverse the account's exposure.
-    for id in stop_order_ids {
-        if let Err(e) = broker.cancel_order(id).await {
-            // An already-consumed stop (the one that fired) is expected to fail.
-            log::warn!("[{ticker}] stop {id} not cancelled ({reason}): {e}");
-        }
-    }
+    cancel_stops(broker, stop_order_ids, &format!("[{ticker}] {reason}")).await;
 
     match broker.position(ticker).await {
         Ok(Some(p)) if p.quantity != 0 => {}
@@ -291,12 +302,14 @@ pub async fn close_position(
 mod tests {
     use super::*;
     use mb_broker::MockBroker;
+    use mb_core::{BrokerKind, Candle, CandleInterval, OrderBook, OrderResponse, PortfolioView};
 
     fn buy_decision(price: f64) -> agent::TradingDecision {
         agent::TradingDecision {
             order_type: OrderType::Limit,
             fixed_quantity: None,
             research_text: None,
+            signal_computed_at: None,
             ticker: "SBER".to_string(),
             action: Action::Buy,
             confidence: 0.9,
@@ -404,5 +417,116 @@ mod tests {
         .expect("closed");
         let after = broker.position("SBER").await.unwrap();
         assert!(after.is_none(), "close must flatten the position");
+    }
+
+    /// A broker laid out like T-Invest: stop orders sit behind their own
+    /// service, and the plain `cancel_order` cannot reach them.
+    struct StopServiceBroker {
+        inner: MockBroker,
+        stop_cancels: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Broker for StopServiceBroker {
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+        fn broker_kind(&self) -> BrokerKind {
+            self.inner.broker_kind()
+        }
+        async fn candles(
+            &self,
+            instrument: &str,
+            interval: CandleInterval,
+            days: u32,
+        ) -> Result<Vec<Candle>> {
+            self.inner.candles(instrument, interval, days).await
+        }
+        async fn last_price(&self, instrument: &str) -> Result<f64> {
+            self.inner.last_price(instrument).await
+        }
+        async fn order_book(&self, instrument: &str, depth: u32) -> Result<OrderBook> {
+            self.inner.order_book(instrument, depth).await
+        }
+        async fn place_order(&self, request: OrderRequest) -> Result<OrderResponse> {
+            self.inner.place_order(request).await
+        }
+        async fn cancel_order(&self, order_id: &str) -> Result<()> {
+            if order_id.starts_with("mock_stop_") {
+                return Err(anyhow!("{} is a stop order id", order_id));
+            }
+            self.inner.cancel_order(order_id).await
+        }
+        async fn cancel_stop_order(&self, stop_order_id: &str) -> Result<()> {
+            self.stop_cancels
+                .lock()
+                .unwrap()
+                .push(stop_order_id.to_string());
+            self.inner.cancel_order(stop_order_id).await
+        }
+        async fn get_orders(&self, instrument: Option<&str>) -> Result<Vec<OrderResponse>> {
+            self.inner.get_orders(instrument).await
+        }
+        async fn get_order_status(&self, order_id: &str) -> Result<OrderStatus> {
+            self.inner.get_order_status(order_id).await
+        }
+        async fn portfolio(&self) -> Result<PortfolioView> {
+            self.inner.portfolio().await
+        }
+        async fn balance(&self) -> Result<f64> {
+            self.inner.balance().await
+        }
+        fn account_id(&self) -> &str {
+            self.inner.account_id()
+        }
+    }
+
+    #[tokio::test]
+    async fn close_cancels_the_sibling_stop_through_the_stop_service() {
+        let inner = MockBroker::new("test".to_string(), 1_000_000.0);
+        inner.set_price("SBER", 100.0).await;
+        inner.set_position("SBER", 10, 100.0).await;
+        let stop = inner
+            .place_stop_order(StopOrderRequest {
+                instrument: "SBER".into(),
+                action: OrderAction::Sell,
+                kind: StopOrderKind::TakeProfit,
+                quantity: 10,
+                stop_price: 110.0,
+                price: None,
+                account_id: "test".into(),
+                client_order_id: None,
+            })
+            .await
+            .unwrap();
+        assert!(stop.order_id.starts_with("mock_stop_"));
+        let wrapper = Arc::new(StopServiceBroker {
+            inner,
+            stop_cancels: Default::default(),
+        });
+        let broker: Arc<dyn Broker> = wrapper.clone();
+
+        close_position(
+            &broker,
+            "SBER",
+            &Action::Buy,
+            10.0,
+            std::slice::from_ref(&stop.order_id),
+            "TP",
+        )
+        .await
+        .expect("closed");
+
+        // The sibling stop is gone — and it went through the stop service,
+        // which is the only road that reaches it on such a broker.
+        assert_eq!(*wrapper.stop_cancels.lock().unwrap(), vec![stop.order_id]);
+        assert!(
+            wrapper
+                .inner
+                .get_stop_orders(None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }

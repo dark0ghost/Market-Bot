@@ -8,6 +8,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+async-trait = "0.1"
 mb-core = { workspace = true }
 mb-analysis = { workspace = true }
 mb-broker = { workspace = true }
@@ -32,5 +33,4 @@ name = "mb_runtime"
 path = "src/lib.rs"
 
 [dev-dependencies]
-async-trait = "0.1"
 serde_json = { workspace = true }

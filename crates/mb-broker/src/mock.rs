@@ -68,6 +68,8 @@ struct RestingOrder {
     limit_price: Option<f64>,
     /// Activation price for stop / stop-limit orders.
     stop_price: Option<f64>,
+    /// StopLoss or TakeProfit, for the direction the trigger checks.
+    stop_kind: Option<StopOrderKind>,
     created_at: DateTime<Utc>,
     /// Remaining quantity (partial fills reduce it).
     remaining: i32,
@@ -251,10 +253,28 @@ impl MockBroker {
                     OrderAction::Buy => price <= limit,
                     OrderAction::Sell => price >= limit,
                 },
-                (None, Some(stop)) => match action {
-                    OrderAction::Buy => price >= stop,
-                    OrderAction::Sell => price <= stop,
-                },
+                (None, Some(stop)) => {
+                    // A stop-loss fires against the move; a take-profit locks
+                    // the gain in on the way up. Without a recorded kind (an
+                    // old plain stop) the legacy falling trigger applies.
+                    let falling = !matches!(r.stop_kind, Some(StopOrderKind::TakeProfit));
+                    match action {
+                        OrderAction::Sell => {
+                            if falling {
+                                price <= stop
+                            } else {
+                                price >= stop
+                            }
+                        }
+                        OrderAction::Buy => {
+                            if falling {
+                                price >= stop
+                            } else {
+                                price <= stop
+                            }
+                        }
+                    }
+                }
                 (None, None) => true, // delayed market order
             };
             if !triggered {
@@ -529,6 +549,7 @@ impl Broker for MockBroker {
                 request: request.clone(),
                 limit_price: Some(price),
                 stop_price: None,
+                stop_kind: None,
                 created_at: created,
                 remaining: request.quantity,
             });
@@ -644,6 +665,7 @@ impl Broker for MockBroker {
                             request: request.clone(),
                             limit_price: None,
                             stop_price: None,
+                            stop_kind: None,
                             created_at: created,
                             remaining: request.quantity,
                         },
@@ -686,6 +708,7 @@ impl Broker for MockBroker {
                         request: request.clone(),
                         limit_price: None,
                         stop_price: None,
+                        stop_kind: None,
                         created_at: created,
                         remaining: rest_qty,
                     });
@@ -717,6 +740,7 @@ impl Broker for MockBroker {
             request: spec,
             limit_price: request.price,
             stop_price: Some(request.stop_price),
+            stop_kind: Some(request.kind),
             created_at: created,
             remaining: request.quantity,
         });
@@ -744,6 +768,28 @@ impl Broker for MockBroker {
         state.resting.retain(|r| r.order_id != order_id);
         state.delayed.remove(order_id);
         Ok(())
+    }
+
+    /// Resting stop orders as the book sees them: the ones that already
+    /// triggered or were cancelled are gone from it.
+    async fn get_stop_orders(&self, instrument: Option<&str>) -> Result<Vec<StopOrderView>> {
+        let state = self.state.lock().await;
+        Ok(state
+            .resting
+            .iter()
+            .filter(|r| r.request.order_type == OrderType::Stop)
+            .filter(|r| {
+                instrument.is_none_or(|t| bare_ticker(&r.request.instrument) == bare_ticker(t))
+            })
+            .map(|r| StopOrderView {
+                stop_order_id: r.order_id.clone(),
+                instrument: r.request.instrument.clone(),
+                action: r.request.action.clone(),
+                quantity: r.remaining,
+                stop_price: r.stop_price.unwrap_or(0.0),
+                working: true,
+            })
+            .collect())
     }
 
     async fn get_orders(&self, instrument: Option<&str>) -> Result<Vec<OrderResponse>> {
@@ -952,6 +998,76 @@ mod tests {
 
         assert_eq!(resp.status, OrderStatus::Rejected);
         assert_eq!(broker.position("SBER").await.unwrap().unwrap().quantity, 5);
+    }
+
+    #[tokio::test]
+    async fn take_profit_stops_fire_on_the_way_up() {
+        let broker = MockBroker::new("ACC-1".into(), 10_000.0);
+        broker.set_position("SBER", 5, 120.0).await;
+        broker.set_price("SBER", 120.0).await;
+
+        let stop = StopOrderRequest {
+            instrument: "SBER".to_string(),
+            action: OrderAction::Sell,
+            kind: StopOrderKind::TakeProfit,
+            quantity: 5,
+            stop_price: 130.0,
+            price: None,
+            account_id: "ACC-1".to_string(),
+            client_order_id: None,
+        };
+        let resp = broker.place_stop_order(stop).await.unwrap();
+
+        // Price below the target: the take-profit keeps waiting.
+        broker.set_price("SBER", 110.0).await;
+        assert_eq!(
+            broker.get_order_status(&resp.order_id).await.unwrap(),
+            OrderStatus::New
+        );
+
+        // Price reaches the target: the gain is locked in.
+        broker.set_price("SBER", 131.0).await;
+        assert_eq!(
+            broker.get_order_status(&resp.order_id).await.unwrap(),
+            OrderStatus::Filled
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_orders_are_listed_until_cancelled() {
+        let broker = MockBroker::new("ACC-1".into(), 10_000.0);
+        let stop = broker
+            .place_stop_order(StopOrderRequest {
+                instrument: "SBER".into(),
+                action: OrderAction::Sell,
+                kind: StopOrderKind::StopLoss,
+                quantity: 10,
+                stop_price: 90.0,
+                price: None,
+                account_id: "ACC-1".into(),
+                client_order_id: None,
+            })
+            .await
+            .unwrap();
+
+        let listed = broker.get_stop_orders(Some("SBER")).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].stop_order_id, stop.order_id);
+        assert_eq!(listed[0].action, OrderAction::Sell);
+        assert_eq!(listed[0].quantity, 10);
+        assert_eq!(listed[0].stop_price, 90.0);
+        assert!(listed[0].working);
+        assert!(
+            broker
+                .get_stop_orders(Some("GAZP"))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // The default `cancel_stop_order` goes through `cancel_order`.
+        broker.cancel_stop_order(&stop.order_id).await.unwrap();
+        assert!(broker.get_stop_orders(None).await.unwrap().is_empty());
     }
 
     #[tokio::test]

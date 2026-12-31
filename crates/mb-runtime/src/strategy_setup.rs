@@ -27,6 +27,7 @@ pub fn create_strategy(account: &AccountConfig, agent: Arc<TradingAgent>) -> Box
                         grid_levels: 11,
                         order_size: 10,
                         grid_ratio: 0.5,
+                        restart: Default::default(),
                     });
             Box::new(GridStrategy::new(cfg))
         }

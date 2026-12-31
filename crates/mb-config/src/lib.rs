@@ -27,6 +27,51 @@ pub struct TradingConfig {
     /// Multi-step research graph (plan 08); off by default.
     #[serde(default)]
     pub research: Option<ResearchGraphConfig>,
+
+    /// Where the restart state of the accounts is kept: the daily-loss anchor,
+    /// the open positions with their stop ids, the book of each grid.
+    /// `data/state` by default.
+    #[serde(default)]
+    pub state_dir: Option<String>,
+
+    /// Wall-clock budget for one broker API call, seconds (default 10). The
+    /// broker stays the source of truth: a timed-out order is re-noticed by
+    /// the next reconciliation, and the caller fails closed meanwhile.
+    #[serde(default = "default_broker_timeout_secs")]
+    pub broker_timeout_secs: u64,
+
+    /// How long a signal snapshot (news, fundamentals, research computed by the
+    /// slow pass) may be used by the fast tick, seconds (default 900). An older
+    /// snapshot is ignored — the decision is made without that input, with a
+    /// warning carrying the age.
+    #[serde(default = "default_signal_max_age_secs")]
+    pub signal_max_age_secs: u64,
+
+    /// Schedule of the slow pass per account, seconds (default 300 — matches
+    /// the RSS feed TTL). The fast tick never waits on it.
+    #[serde(default = "default_slow_pass_interval_secs")]
+    pub slow_pass_interval_secs: u64,
+
+    /// How many instruments the slow pass computes at once (default 2):
+    /// bounds the parallel LLM/Perplexica load while not serialising feeds.
+    #[serde(default = "default_slow_pass_concurrency")]
+    pub slow_pass_concurrency: usize,
+}
+
+fn default_broker_timeout_secs() -> u64 {
+    10
+}
+
+fn default_signal_max_age_secs() -> u64 {
+    900
+}
+
+fn default_slow_pass_interval_secs() -> u64 {
+    300
+}
+
+fn default_slow_pass_concurrency() -> usize {
+    2
 }
 
 /// Perplexica search settings (defined in `mb-mcp`, re-exported for config files).
@@ -236,6 +281,19 @@ pub struct StrategyParameters {
 /// for config files).
 pub use mb_research::ResearchGraphConfig;
 
+/// What a grid does with working orders on its instrument that it has no record
+/// of: what a crash of an older version left behind, a lost state file, or an
+/// order placed by hand.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GridRestart {
+    /// Cancel them before the grid is initialized: the instrument belongs to the grid.
+    #[default]
+    Cancel,
+    /// Leave them and warn; the grid is initialized beside them.
+    Keep,
+}
+
 /// Grid strategy configuration
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct GridConfig {
@@ -245,6 +303,9 @@ pub struct GridConfig {
     pub order_size: u32,
     #[serde(default = "default_grid_ratio")]
     pub grid_ratio: f64,
+    /// Orders on the instrument that no state file accounts for.
+    #[serde(default)]
+    pub restart: GridRestart,
 }
 
 const fn default_grid_ratio() -> f64 {
@@ -286,6 +347,14 @@ pub struct LlmConfig {
     pub model: String,
     pub host: String,
     pub port: u16,
+    /// Wall-clock budget for one LLM call, seconds (default 120). A hung Ollama
+    /// must not stall the tick forever; the caller falls back to rule-based.
+    #[serde(default = "default_llm_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+fn default_llm_timeout_secs() -> u64 {
+    120
 }
 
 /// Dashboard configuration
@@ -565,6 +634,7 @@ mod tests {
             grid_levels: 10,
             order_size: 1,
             grid_ratio: 0.5,
+            restart: Default::default(),
         });
         assert!(
             cfg.validate()
@@ -637,6 +707,7 @@ mod tests {
             grid_levels: 11,
             order_size: 10,
             grid_ratio: 0.5,
+            restart: Default::default(),
         });
         let err = cfg.validate().unwrap_err().to_string();
         assert!(

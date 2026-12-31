@@ -12,7 +12,7 @@ pub mod trading_calendar;
 pub use ai::AiStrategy;
 pub use grid::{GridLevel, GridState, GridStrategy, OrderSide};
 pub use grid_bot::{GridBot, GridBotConfig};
-pub use grid_executor::{GridExecutor, GridOrderResult, RebalanceResult};
+pub use grid_executor::{GridBook, GridExecutor, GridOrderResult, RebalanceResult};
 pub use interval::IntervalStrategy;
 pub use mb_core::Strategy;
 pub use mean_reversion::MeanReversionStrategy;

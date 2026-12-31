@@ -216,6 +216,7 @@ mod tests {
             grid_levels: 11,
             order_size: 10,
             grid_ratio: 0.5,
+            restart: Default::default(),
         };
 
         let strategy = GridStrategy::new(config);
@@ -236,6 +237,7 @@ mod tests {
             grid_levels: 11,
             order_size: 10,
             grid_ratio: 0.5,
+            restart: Default::default(),
         };
 
         let strategy = GridStrategy::new(config);
