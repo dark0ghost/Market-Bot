@@ -48,17 +48,17 @@ Data flow: `Candles + OrderBook -> indicators + FinBERT news sentiment -> Decisi
 ```
 ai-trade-bot/
 ├── crates/                      # Workspace libraries (acyclic dependency graph)
-│   ├── mb-core/                 # Domain types, Broker trait, risk limits (leaf)
+│   ├── mb-core/                 # Domain types, Broker trait, Clock, TradingCalendar, grid types (leaf)
 │   ├── llm-pipeline/            # Ollama transport + reply parsing
 │   ├── mb-ml/                   # ONNX FinBERT inference with hot-reload
 │   ├── mb-mcp/                  # MCP transport + Perplexica (analysis-only)
-│   ├── mb-analysis/             # Technical, news/LLM sentiment, fundamentals, regime
+│   ├── mb-analysis/             # Technical, news/LLM sentiment, fundamentals, regime (HTTP behind traits)
 │   ├── mb-broker/               # T-Invest, Finam, MCP data feeds, mock, SDK clients
 │   ├── mb-research/             # ResearchAgent, LangGraph graph, reports, Redis store
 │   ├── mb-decision/             # TradingAgent, supervisor, calibration, ensemble
-│   ├── mb-execution/            # Position manager/tracker, risk gate, TWAP/VWAP
+│   ├── mb-execution/            # Position manager/tracker, risk gate, TWAP/VWAP, grid engine
 │   ├── mb-config/               # Config schema: accounts, instruments, strategies, risk
-│   ├── mb-strategy/             # Grid, interval, momentum, mean reversion, multi, AI
+│   ├── mb-strategy/             # Interval, momentum, mean reversion, multi, AI (grid engine lives in mb-execution)
 │   ├── mb-api/                  # Axum dashboard + analysis feed
 │   ├── mb-backtest/             # Offline candle replay (no-lookahead broker)
 │   └── mb-runtime/              # Account loop, broker/strategy setup, order execution

@@ -101,6 +101,43 @@
   состояния и миграция JSON), `mb-runtime` (журнал тика, персист новостей,
   replay снапшота), `mb-api` (история ордеров из стора).
 
+#### Слои крейтов и наблюдаемость (план 09, этап D)
+- `mb-config` — лист: `PerplexicaConfig`/`ModelConfig` (из `mb-mcp`) и
+  `ResearchGraphConfig` (из `mb-research`) переехали в него; старые модули
+  реэкспортируют, пути потребителей не изменились.
+- Сеточный движок (`GridStrategy`/`GridExecutor`/`GridBot`) переехал из
+  `mb-strategy` в `mb-execution::grid`; `GridLevel`/`GridState`/`OrderSide` и
+  `TradingCalendar` стали типами `mb-core`. В `mb-strategy` остался чистый
+  расчёт сигналов: `mb-broker` — dev-зависимость (MockBroker в тестах),
+  `mb-execution` и SDK-крейт убраны.
+- Проверка слоёв в тестах: `mb-config/tests/layering.rs` парсит
+  `[dependencies]` всех крейтов и падает при нарушении целевой формы
+  (листья `mb-core`/`mb-config`/`mb-store`/`llm-pipeline`/`mb-ml`;
+  `mb-strategy` без `mb-execution`/`mb-broker`).
+- Инжектируемый `Clock` (`mb-core`): `SystemClock` в проде, `FixedClock`
+  в тестах. Якорь дневного убытка (AI-цикл и сетка) ведёт себя по MSK-полуночи
+  (21:00 UTC), сессионный гейт и `opened_at` читают часы — граничные тесты
+  проходят ровно через 21:00 UTC и 18:44/18:45 MSK.
+- `mb-analysis`: HTTP-вызовы за трейтами `RssFetcher` и `MoexFetcher`
+  (прод-имплементации на прежнем reqwest-клиенте); разбор RSS и расчёт
+  мультипликаторов — чистые функции; тесты подают canned-тела без сети.
+- `tracing`: LogRouter остаётся единственным `log`-логгером и сам
+  пробрасывает записи в `tracing`; сабскрайбер пишет поток JSONL в
+  `TRACING_FILE` (`data/tracing.jsonl` по умолчанию, детализация —
+  `TRACING_FILTER`). Каждое решение emits structured event с `account_id`,
+  `ticker`, `decision_id` (id строки журнала), действием, уверенностью и
+  путём; сетка — те же поля для каждого выставленного уровня.
+- Метрики на health-сервере: `BotMetrics` (длительность тика, латентность
+  внешних вызовов по провайдеру с p50/p95 — `broker/<call>`,
+  `llm/decision`, `llm/supervisor_decide`, `rss/fetch` — решения по
+  действиям, последняя эквити); эндпоинты `/metrics` и `/api/metrics`.
+- Задачи дашборда и health-сервера под супервизией: падение рестартует
+  задачу с backoff (удвоение до 30 с, долгоживущий рестарт — с 1 с) и
+  ERROR в лог.
+- Сквозной тест: momentum-Buy проходит путь свечи → сигнал → решение →
+  MOEX-гейт (замороженные часы) → ордер на MockBroker → позиция в трекере
+  со стопами SL/TP, следующий тик держит, а не докупает.
+
 #### `use_llm` по умолчанию — `false`
 - Умолчание `ai_config.use_llm` было `true` в коде и `false` в документации
   (ru/en). Теперь код соответствует документации и правилу тика «LLM only when
