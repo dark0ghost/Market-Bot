@@ -22,9 +22,10 @@ pub mod logging;
 
 pub use analysis::{NewsArticle, NewsSentiment, Sentiment};
 pub use error::BotError;
+pub use mb_core::{GridLevel, GridState, OrderSide};
 pub use mb_core::{OrderAction, OrderStatus};
+pub use mb_execution::GridStrategy;
 pub use mb_execution::{OrderResult, PositionManager, TradingExecutor};
-pub use mb_strategy::{GridLevel, GridState, GridStrategy, OrderSide};
 
 pub use analysis::fundamental::{
     CompanyRating, DividendMetrics, FinancialHealthMetrics, FundamentalAnalysis,

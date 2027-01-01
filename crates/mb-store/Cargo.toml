@@ -1,0 +1,23 @@
+[package]
+name = "mb-store"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+description = "Persistence (plan 09, stage C): point-in-time data, journal and runtime state on Postgres (pure Rust driver) with an in-memory store for tests"
+license.workspace = true
+publish = false
+
+[dependencies]
+anyhow = { workspace = true }
+async-trait = "0.1"
+chrono = { version = "0.4.38", features = ["serde"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.10"
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time"] }
+tokio-postgres = { version = "0.7.19", features = ["with-serde_json-1", "with-chrono-0_4"] }
+log = "0.4.22"
+
+[lib]
+name = "mb_store"
+path = "src/lib.rs"

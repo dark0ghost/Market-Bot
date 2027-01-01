@@ -510,7 +510,11 @@ pub struct FinamBroker {
 
 impl FinamBroker {
     pub async fn new(api_token: &str, account_id: String) -> Result<Self> {
-        let http = Client::builder().user_agent("ai-trade-bot/0.2").build()?;
+        let http = Client::builder()
+            .user_agent("ai-trade-bot/0.2")
+            // A hung Finam endpoint must not stall the tick forever.
+            .timeout(std::time::Duration::from_secs(30))
+            .build()?;
 
         let base_url = "https://api.finam.ru".to_string();
         let token = Self::login(&http, &base_url, api_token).await?;

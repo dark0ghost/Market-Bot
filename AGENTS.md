@@ -48,17 +48,17 @@ Data flow: `Candles + OrderBook -> indicators + FinBERT news sentiment -> Decisi
 ```
 ai-trade-bot/
 ├── crates/                      # Workspace libraries (acyclic dependency graph)
-│   ├── mb-core/                 # Domain types, Broker trait, risk limits (leaf)
-│   ├── llm-pipeline/            # Ollama transport + reply parsing
+│   ├── mb-core/                 # Domain types, Broker trait, Clock, TradingCalendar, grid types (leaf)
+│   ├── llm-pipeline/            # ChatProvider transports (Ollama, OpenAI-compatible, chain) + reply parsing
 │   ├── mb-ml/                   # ONNX FinBERT inference with hot-reload
 │   ├── mb-mcp/                  # MCP transport + Perplexica (analysis-only)
-│   ├── mb-analysis/             # Technical, news/LLM sentiment, fundamentals, regime
+│   ├── mb-analysis/             # Technical, news/LLM sentiment, fundamentals, regime (HTTP behind traits)
 │   ├── mb-broker/               # T-Invest, Finam, MCP data feeds, mock, SDK clients
 │   ├── mb-research/             # ResearchAgent, LangGraph graph, reports, Redis store
 │   ├── mb-decision/             # TradingAgent, supervisor, calibration, ensemble
-│   ├── mb-execution/            # Position manager/tracker, risk gate, TWAP/VWAP
+│   ├── mb-execution/            # Position manager/tracker, risk gate, TWAP/VWAP, grid engine
 │   ├── mb-config/               # Config schema: accounts, instruments, strategies, risk
-│   ├── mb-strategy/             # Grid, interval, momentum, mean reversion, multi, AI
+│   ├── mb-strategy/             # Interval, momentum, mean reversion, multi, AI (grid engine lives in mb-execution)
 │   ├── mb-api/                  # Axum dashboard + analysis feed
 │   ├── mb-backtest/             # Offline candle replay (no-lookahead broker)
 │   └── mb-runtime/              # Account loop, broker/strategy setup, order execution
@@ -448,6 +448,9 @@ The pipeline script (`training/pipeline.sh`) runs:
 | **Edition** | Rust edition 2024 |
 | **Broker trait** | `mb_core::traits::Broker` |
 | **Config** | `trader-bot/config/account.json` loaded via serde JSON |
+| **AI inputs** | Only `strategy = "ai"` may call news, fundamentals, research or an LLM. `StrategyType::uses_ai_inputs` is the single source of truth; `TradingConfig::validate` rejects the AI flags on any other strategy |
+| **Restart state** | Each account mirrors its open positions, stop ids, grid books and the daily-loss anchor under `state_dir` (`data/state/<account>/`). `Broker::get_stop_orders`/`cancel_stop_order` recover and cancel them; `grid_config.restart` decides the fate of orders outside the grid's book |
+| **Timeouts & cycles** | Every external call is bounded (`TimedBroker` / `broker_timeout_secs`, `OllamaProvider::with_timeout`, HTTP clients). The fast tick never fetches news/research/LLM inputs for `ai`: the slow pass (`run_slow_pass`) writes `SignalSnapshot`s into a `SignalStore`, the tick reads them and ignores snapshots older than `signal_max_age_secs` |
 
 ## Plugin Manifests
 

@@ -12,6 +12,7 @@ mb-core = { workspace = true }
 mb-analysis = { workspace = true }
 mb-decision = { workspace = true }
 mb-research = { workspace = true }
+mb-store = { workspace = true }
 mb-strategy = { workspace = true }
 axum = "0.7"
 tokio = { workspace = true, features = ["full"] }

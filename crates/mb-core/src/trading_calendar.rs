@@ -99,6 +99,12 @@ impl TradingCalendar {
     }
 
     /// Convenience: is MOEX open right now?
+    /// Session gate for an injected clock, so tests can park time right at a
+    /// session edge (plan 09, stage D).
+    pub fn is_open_with(&self, clock: &dyn crate::clock::Clock) -> bool {
+        self.is_open(clock.now())
+    }
+
     pub fn is_open_now(&self) -> bool {
         self.is_open(Utc::now())
     }
@@ -133,6 +139,19 @@ mod tests {
         // 2026-02-09T06:00:00Z = Monday 09:00 MSK
         let t = Utc.with_ymd_and_hms(2026, 2, 9, 6, 0, 0).unwrap();
         assert!(!cal.is_open(t));
+    }
+
+    /// Session edge through the injected clock (plan 09, stage D): 18:44 MSK
+    /// is the last open minute, 18:45 closes the session.
+    #[test]
+    fn injected_clock_walks_the_session_close() {
+        let cal = TradingCalendar::default();
+        // Monday 2026-02-09 18:44 MSK = 15:44 UTC.
+        let edge = Utc.with_ymd_and_hms(2026, 2, 9, 15, 44, 0).unwrap();
+        let clock = crate::FixedClock::at(edge);
+        assert!(cal.is_open_with(&clock), "18:44 MSK is still open");
+        clock.advance(chrono::Duration::minutes(1));
+        assert!(!cal.is_open_with(&clock), "18:45 MSK closes the session");
     }
 
     /// Monday 2026-02-09 12:00 MSK = 09:00 UTC - within session.

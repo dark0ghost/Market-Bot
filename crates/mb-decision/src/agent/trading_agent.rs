@@ -1,8 +1,5 @@
 use crate::agent::{DecisionMemory, DecisionRecord};
 use anyhow::Result;
-use async_trait::async_trait;
-use llm_pipeline::LlmProvider;
-use llm_pipeline::OllamaProvider;
 use mb_analysis::{
     CompanyRating, FundamentalAnalysis, MarketRegime, NewsSentiment, Recommendation, Sentiment,
     TechnicalAnalysis, Trend,
@@ -12,32 +9,6 @@ use mb_core::{Candle, OrderType};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
-
-/// Trait abstracting the LLM query interface.
-/// Returns the raw text response from an LLM given a prompt.
-#[async_trait]
-pub trait LlmQuery: Send + Sync {
-    async fn query(&self, prompt: String) -> Result<String>;
-}
-
-/// Wraps the real OllamaProvider into LlmQuery.
-pub struct OllamaQuery {
-    inner: OllamaProvider,
-}
-
-impl OllamaQuery {
-    pub fn new(provider: OllamaProvider) -> Self {
-        Self { inner: provider }
-    }
-}
-
-#[async_trait]
-impl LlmQuery for OllamaQuery {
-    async fn query(&self, prompt: String) -> Result<String> {
-        let resp = self.inner.send_message(prompt).await?;
-        Ok(resp.message.content)
-    }
-}
 
 /// Trading agent decision
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -66,6 +37,10 @@ pub struct TradingDecision {
     /// a record without its context cannot be replayed for regression).
     #[serde(default)]
     pub research_text: Option<String>,
+    /// When the signal snapshot this decision was made with was computed
+    /// (unix seconds); stamped by the account tick, `None` without a snapshot.
+    #[serde(default)]
+    pub signal_computed_at: Option<u64>,
 }
 
 /// Action type
@@ -108,24 +83,91 @@ pub struct DecisionContext {
 }
 
 /// Current position
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CurrentPosition {
     pub quantity: i32,
     pub average_price: f64,
     pub current_value: f64,
 }
 
+/// The decision context as it was at decision time (plan 09, stage C).
+///
+/// Stored with every journaled decision and exported in the dataset, so a
+/// recorded decision can be replayed against exactly the inputs it saw — no
+/// look-ahead and no dependence on what the feeds serve later. Candles are
+/// left out on purpose: they are large and no rule/LLM decision reads them.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DecisionSnapshot {
+    pub ticker: String,
+    pub company_name: String,
+    pub current_price: f64,
+    pub news_sentiment: Option<NewsSentiment>,
+    pub technical_analysis: Option<TechnicalAnalysis>,
+    pub fundamental_analysis: Option<FundamentalAnalysis>,
+    pub available_balance: f64,
+    pub current_position: Option<CurrentPosition>,
+    pub risk_config: Option<RiskManagementConfig>,
+    pub max_position_pct: f64,
+    pub market_regime: MarketRegime,
+    pub drawdown_pct: Option<f64>,
+    pub market_research: Option<mb_research::research_report::ResearchReport>,
+}
+
+impl DecisionSnapshot {
+    pub fn from_context(ctx: &DecisionContext) -> Self {
+        DecisionSnapshot {
+            ticker: ctx.ticker.clone(),
+            company_name: ctx.company_name.clone(),
+            current_price: ctx.current_price,
+            news_sentiment: ctx.news_sentiment.clone(),
+            technical_analysis: ctx.technical_analysis.clone(),
+            fundamental_analysis: ctx.fundamental_analysis.clone(),
+            available_balance: ctx.available_balance,
+            current_position: ctx.current_position.clone(),
+            risk_config: ctx.risk_config.clone(),
+            max_position_pct: ctx.max_position_pct,
+            market_regime: ctx.market_regime,
+            drawdown_pct: ctx.drawdown_pct,
+            market_research: ctx.market_research.clone(),
+        }
+    }
+
+    /// Rebuild the decision context from the recorded snapshot. Candles are
+    /// empty: they are not part of the snapshot.
+    pub fn to_context(&self) -> DecisionContext {
+        DecisionContext {
+            ticker: self.ticker.clone(),
+            company_name: self.company_name.clone(),
+            current_price: self.current_price,
+            news_sentiment: self.news_sentiment.clone(),
+            technical_analysis: self.technical_analysis.clone(),
+            fundamental_analysis: self.fundamental_analysis.clone(),
+            available_balance: self.available_balance,
+            current_position: self.current_position.clone(),
+            risk_config: self.risk_config.clone(),
+            max_position_pct: self.max_position_pct,
+            market_regime: self.market_regime,
+            drawdown_pct: self.drawdown_pct,
+            candles: Vec::new(),
+            market_research: self.market_research.clone(),
+        }
+    }
+}
+
 /// LLM-based trading agent
 pub struct TradingAgent {
-    llm_query: Box<dyn LlmQuery>,
+    provider: Arc<dyn llm_pipeline::ChatProvider>,
     model_name: String,
+    /// Wall-clock budget for one decision call (plan 09, stage E: the
+    /// timeout rides the request, not the transport).
+    call_timeout: std::time::Duration,
     /// Dual persistence: RAM + flash (JSON file)
     pub memory: Arc<RwLock<DecisionMemory>>,
 }
 
 impl TradingAgent {
     pub fn new(
-        llm_query: Box<dyn LlmQuery>,
+        provider: Arc<dyn llm_pipeline::ChatProvider>,
         model_name: String,
         memory_path: Option<PathBuf>,
     ) -> Result<Self> {
@@ -134,10 +176,30 @@ impl TradingAgent {
             None => DecisionMemory::new(1000),
         };
         Ok(TradingAgent {
-            llm_query,
+            provider,
             model_name,
+            call_timeout: llm_pipeline::DEFAULT_CALL_TIMEOUT,
             memory: Arc::new(RwLock::new(memory)),
         })
+    }
+
+    /// Set the per-request wall-clock budget from the config (plan 09).
+    pub fn with_call_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.call_timeout = timeout;
+        self
+    }
+
+    /// One LLM call: the thinking-model blocks are stripped before the JSON
+    /// parser sees anything (plan 09, stage E).
+    async fn query_llm(&self, prompt: String) -> Result<String> {
+        let response = self
+            .provider
+            .chat(llm_pipeline::ChatRequest::user_prompt(
+                prompt,
+                self.call_timeout,
+            ))
+            .await?;
+        Ok(llm_pipeline::strip_think_blocks(&response.content))
     }
 
     /// Model backing this agent, used as the provider label in decision memory.
@@ -148,7 +210,7 @@ impl TradingAgent {
     /// Make trading decision
     pub async fn make_decision(&self, context: DecisionContext) -> Result<TradingDecision> {
         let prompt = self.build_decision_prompt(&context);
-        let llm_response = self.llm_query.query(prompt).await?;
+        let llm_response = self.query_llm(prompt).await?;
         let decision = self.parse_llm_response(&llm_response, &context)?;
         Ok(decision)
     }
@@ -327,6 +389,7 @@ impl TradingAgent {
             order_type: OrderType::Limit,
             fixed_quantity: None,
             research_text,
+            signal_computed_at: None,
             ticker: context.ticker,
             action,
             confidence,
@@ -459,7 +522,56 @@ impl TradingAgent {
             &decision.rationale,
             provider,
         )
-        .with_research_text(decision.research_text.clone());
+        .with_research_text(decision.research_text.clone())
+        .with_signal_computed_at(decision.signal_computed_at);
+        self.push_record(record).await;
+    }
+
+    /// Record an accepted decision together with the snapshot it was decided on
+    /// and the path that produced it (`rule` / `llm` / `supervisor`), so the
+    /// decision can be replayed on the recorded inputs (plan 09, stage C).
+    pub async fn record_accepted_with_snapshot(
+        &self,
+        decision: &TradingDecision,
+        provider: &str,
+        snapshot: Option<DecisionSnapshot>,
+        decision_path: Option<&str>,
+    ) {
+        if decision.action == Action::Hold {
+            return;
+        }
+        let record = DecisionRecord::new(
+            &decision.ticker,
+            decision.action.clone(),
+            decision.confidence,
+            decision.current_price,
+            decision.stop_loss,
+            &decision.rationale,
+            provider,
+        )
+        .with_research_text(decision.research_text.clone())
+        .with_signal_computed_at(decision.signal_computed_at);
+        let record = self.attach_replay_context(record, snapshot, decision_path);
+        self.push_record(record).await;
+    }
+
+    fn attach_replay_context(
+        &self,
+        record: DecisionRecord,
+        snapshot: Option<DecisionSnapshot>,
+        decision_path: Option<&str>,
+    ) -> DecisionRecord {
+        let record = match snapshot {
+            Some(snapshot) => record.with_snapshot(snapshot),
+            None => record,
+        };
+        match decision_path {
+            Some(path) => record.with_decision_path(path),
+            None => record,
+        }
+    }
+
+    async fn push_record(&self, record: DecisionRecord) {
         let save_handle = {
             if let Ok(mut memory) = self.memory.write() {
                 memory.push_in_memory(record.clone());
@@ -703,6 +815,7 @@ impl TradingAgent {
             order_type: OrderType::Limit,
             fixed_quantity: None,
             research_text,
+            signal_computed_at: None,
             ticker: context.ticker.clone(),
             action,
             confidence,
@@ -819,7 +932,7 @@ mod tests {
     use super::*;
     use async_trait::async_trait;
 
-    /// Mock LLM provider that returns a predefined JSON response.
+    /// Mock chat provider that returns a predefined JSON response.
     pub struct MockLlmQuery {
         response: String,
     }
@@ -833,15 +946,28 @@ mod tests {
     }
 
     #[async_trait]
-    impl LlmQuery for MockLlmQuery {
-        async fn query(&self, _prompt: String) -> Result<String> {
-            Ok(self.response.clone())
+    impl llm_pipeline::ChatProvider for MockLlmQuery {
+        async fn chat(
+            &self,
+            _req: llm_pipeline::ChatRequest,
+        ) -> Result<llm_pipeline::ChatResponse, llm_pipeline::LlmError> {
+            Ok(llm_pipeline::ChatResponse {
+                content: self.response.clone(),
+                reasoning: None,
+                usage: None,
+                latency: std::time::Duration::ZERO,
+                model: "mock".to_string(),
+            })
+        }
+
+        fn name(&self) -> &str {
+            "mock"
         }
     }
 
     fn make_mock_agent(response: &str) -> TradingAgent {
         TradingAgent::new(
-            Box::new(MockLlmQuery::new(response)),
+            std::sync::Arc::new(MockLlmQuery::new(response)),
             "test".to_string(),
             None,
         )

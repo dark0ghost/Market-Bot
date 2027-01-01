@@ -46,13 +46,37 @@ pub trait Broker: Send + Sync {
     /// Place a broker-side stop order (StopLoss / TakeProfit).
     ///
     /// Default impl returns an error - brokers that don't support native stop orders
-    /// (e.g. Mock) opt out, and callers must keep an in-memory stop as a fallback.
+    /// opt out, and callers must keep an in-memory stop as a fallback.
     async fn place_stop_order(&self, _request: StopOrderRequest) -> Result<OrderResponse> {
         Err(anyhow::anyhow!(
             "broker {} does not support native stop orders",
             self.name()
         ))
     }
+
+    /// Stop orders for `instrument` (every instrument when `None`), working
+    /// ones and the recently finished alike.
+    ///
+    /// Default impl returns an error: brokers that cannot list their stops opt
+    /// out, and callers fall back to the ids they recorded themselves.
+    async fn get_stop_orders(&self, instrument: Option<&str>) -> Result<Vec<StopOrderView>> {
+        let _ = instrument;
+        Err(anyhow::anyhow!(
+            "broker {} does not list stop orders",
+            self.name()
+        ))
+    }
+
+    /// Cancel a stop order by the id `place_stop_order` returned.
+    ///
+    /// Default impl goes through [`Self::cancel_order`]: brokers that keep stop
+    /// orders in the same id space as plain orders need nothing else. A broker
+    /// with a separate stop-order service must override it, or a sibling stop
+    /// outlives the position it was protecting.
+    async fn cancel_stop_order(&self, stop_order_id: &str) -> Result<()> {
+        self.cancel_order(stop_order_id).await
+    }
+
     async fn cancel_order(&self, order_id: &str) -> Result<()>;
     async fn get_orders(&self, instrument: Option<&str>) -> Result<Vec<OrderResponse>>;
     async fn get_order_status(&self, order_id: &str) -> Result<OrderStatus>;

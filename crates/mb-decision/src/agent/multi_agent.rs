@@ -11,6 +11,7 @@ use crate::provider::prediction::{Prediction, PredictionContext};
 use anyhow::Result;
 use mb_analysis::regime::MarketRegime;
 use mb_ml::nlp::FinBertInference;
+use mb_store::{CalibrationOutcomeRow, NewCalibrationOutcome};
 use std::sync::Arc;
 
 /// One predictor's vote inside an [`AnalystProposal`] — the per-predictor
@@ -80,7 +81,7 @@ impl AnalystAgent {
     /// a missing `models/finbert/model.onnx` used to make the supervisor unusable
     /// rather than merely less informed.
     pub fn new(
-        llm_provider: llm_pipeline::OllamaProvider,
+        llm_provider: std::sync::Arc<dyn llm_pipeline::ChatProvider>,
         model_name: &str,
         finbert: impl Into<Option<Arc<FinBertInference>>>,
         memory: Arc<std::sync::RwLock<DecisionMemory>>,
@@ -512,7 +513,7 @@ impl SupervisorAgent {
     /// rather than failing every tick. `memory` is the shared decision history
     /// (few-shot prompts, win-rate risk checks, calibration outcomes).
     pub fn new(
-        llm_provider: llm_pipeline::OllamaProvider,
+        llm_provider: std::sync::Arc<dyn llm_pipeline::ChatProvider>,
         model_name: &str,
         finbert: impl Into<Option<Arc<FinBertInference>>>,
         max_position_pct: f64,
@@ -535,16 +536,33 @@ impl SupervisorAgent {
     }
 
     pub fn record_outcome(&mut self, correct: bool, pnl: Option<f64>) {
+        let _ = self.record_outcome_for("", correct, pnl);
+    }
+
+    /// Like [`Self::record_outcome`], tagging every vote with `ticker` and
+    /// returning the `calibration_outcomes` rows to persist (plan 09, stage C).
+    pub fn record_outcome_for(
+        &mut self,
+        ticker: &str,
+        correct: bool,
+        pnl: Option<f64>,
+    ) -> Vec<NewCalibrationOutcome> {
         let votes = match self.analyst.last_votes.lock() {
             Ok(v) => v.clone(),
             Err(e) => e.into_inner().clone(),
         };
         for (provider, confidence, conviction, action) in votes {
-            self.analyst
-                .ensemble
-                .tracker_mut()
-                .record_outcome(&provider, confidence, conviction, action, correct, pnl);
+            self.analyst.ensemble.tracker_mut().record_outcome_for(
+                &provider, ticker, confidence, conviction, action, correct, pnl,
+            );
         }
+        self.analyst.ensemble.tracker_mut().take_pending_outcomes()
+    }
+
+    /// Load persisted calibration history at startup so Platt scaling survives
+    /// restarts (plan 09, stage C).
+    pub fn hydrate_calibration(&mut self, rows: &[CalibrationOutcomeRow]) {
+        self.analyst.ensemble.tracker_mut().load_outcomes(rows);
     }
 
     pub async fn decide(&self, ctx: &DecisionContext) -> Result<SupervisorDecision> {
@@ -816,8 +834,12 @@ mod tests {
     // ─── supervisor ensemble ─────────────────────────────────────────
 
     /// Port 1 is never open, so the LLM provider fails immediately.
-    fn dead_llm() -> llm_pipeline::OllamaProvider {
-        llm_pipeline::OllamaProvider::new("test".to_string(), "http://127.0.0.1".to_string(), 1)
+    fn dead_llm() -> std::sync::Arc<dyn llm_pipeline::ChatProvider> {
+        std::sync::Arc::new(llm_pipeline::OllamaProvider::new(
+            "test".to_string(),
+            "http://127.0.0.1".to_string(),
+            1,
+        ))
     }
 
     fn ctx_with_data() -> DecisionContext {

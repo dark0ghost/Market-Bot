@@ -1,4 +1,6 @@
 use crate::agent::Action;
+use chrono::Utc;
+use mb_store::{CalibrationOutcomeRow, NewCalibrationOutcome};
 use std::collections::{HashMap, VecDeque};
 
 /// Minimum resolved records per provider before a Platt model is fitted; below
@@ -126,6 +128,9 @@ pub struct PredictionTracker {
     /// Fitted models, invalidated (removed) when new outcomes arrive; refitted
     /// lazily by [`PredictionTracker::calibrate`].
     platt_cache: HashMap<String, Option<PlattModel>>,
+    /// Outcomes recorded since the last flush, ready to be written to the
+    /// `calibration_outcomes` table (plan 09, stage C).
+    pending_outcomes: Vec<NewCalibrationOutcome>,
 }
 
 #[derive(Debug, Clone)]
@@ -138,6 +143,7 @@ pub struct ProviderStats {
 #[derive(Debug, Clone)]
 pub struct PredictionRecord {
     pub provider: String,
+    pub ticker: String,
     pub confidence: f64,
     pub conviction: f64,
     pub action: Action,
@@ -161,6 +167,7 @@ impl PredictionTracker {
             provider_history: HashMap::new(),
             max_history_per_provider: 2000,
             platt_cache: HashMap::new(),
+            pending_outcomes: Vec::new(),
         }
     }
 
@@ -178,6 +185,48 @@ impl PredictionTracker {
     pub fn record_outcome(
         &mut self,
         provider: &str,
+        confidence: f64,
+        conviction: f64,
+        action: Action,
+        correct: bool,
+        pnl: Option<f64>,
+    ) {
+        self.record_outcome_for(provider, "", confidence, conviction, action, correct, pnl);
+    }
+
+    /// Record a realized outcome for `ticker` and queue a `calibration_outcomes`
+    /// row for persistence (plan 09, stage C).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_outcome_for(
+        &mut self,
+        provider: &str,
+        ticker: &str,
+        confidence: f64,
+        conviction: f64,
+        action: Action,
+        correct: bool,
+        pnl: Option<f64>,
+    ) {
+        let predicted = format!("{action:?}");
+        self.apply_outcome(
+            provider, ticker, confidence, conviction, action, correct, pnl,
+        );
+        self.pending_outcomes.push(NewCalibrationOutcome {
+            provider: provider.to_string(),
+            ticker: ticker.to_string(),
+            predicted,
+            confidence,
+            outcome: correct,
+            pnl,
+            ts: Utc::now(),
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_outcome(
+        &mut self,
+        provider: &str,
+        ticker: &str,
         confidence: f64,
         conviction: f64,
         action: Action,
@@ -207,6 +256,7 @@ impl PredictionTracker {
 
         self.recent_predictions.push_back(PredictionRecord {
             provider: provider.to_string(),
+            ticker: ticker.to_string(),
             confidence,
             conviction,
             action,
@@ -227,6 +277,30 @@ impl PredictionTracker {
         }
         // New evidence invalidates the cached fit; it is refitted lazily.
         self.platt_cache.remove(provider);
+    }
+
+    /// Rows recorded since the last call, in order, for `calibration_outcomes`.
+    pub fn take_pending_outcomes(&mut self) -> Vec<NewCalibrationOutcome> {
+        std::mem::take(&mut self.pending_outcomes)
+    }
+
+    /// Rebuild calibration history from persisted `calibration_outcomes` rows
+    /// (loaded at startup, plan 09, stage C). Does not queue new rows.
+    pub fn load_outcomes(&mut self, rows: &[CalibrationOutcomeRow]) {
+        for row in rows {
+            let Some(action) = action_from_label(&row.predicted) else {
+                continue;
+            };
+            self.apply_outcome(
+                &row.provider,
+                &row.ticker,
+                row.confidence,
+                row.confidence,
+                action,
+                row.outcome,
+                row.pnl,
+            );
+        }
     }
 
     /// Platt-calibrated confidence for `provider`; the raw value passes through
@@ -303,6 +377,15 @@ impl PredictionTracker {
 
     pub fn ece(&self) -> f64 {
         self.calibration_error()
+    }
+}
+
+fn action_from_label(label: &str) -> Option<Action> {
+    match label {
+        "Buy" => Some(Action::Buy),
+        "Sell" => Some(Action::Sell),
+        "Hold" => Some(Action::Hold),
+        _ => None,
     }
 }
 
@@ -412,5 +495,52 @@ mod tests {
         for p in [0.05, 0.3, 0.5, 0.8, 0.95] {
             assert!((sigmoid(logit(p)) - p).abs() < 1e-9);
         }
+    }
+
+    #[test]
+    fn outcomes_are_queued_for_persistence_and_reloaded_from_rows() {
+        let mut tracker = PredictionTracker::new();
+        for i in 0..MIN_CALIBRATION_SAMPLES {
+            tracker.record_outcome_for(
+                "technical",
+                "SBER",
+                0.9,
+                0.9,
+                Action::Buy,
+                i % 2 == 0,
+                Some(if i % 2 == 0 { 1.0 } else { -1.0 }),
+            );
+        }
+        let pending = tracker.take_pending_outcomes();
+        assert_eq!(pending.len(), MIN_CALIBRATION_SAMPLES);
+        assert_eq!(pending[0].ticker, "SBER");
+        assert_eq!(pending[0].predicted, "Buy");
+        assert!(tracker.take_pending_outcomes().is_empty());
+
+        // A fresh tracker that reads the stored rows calibrates the same way.
+        let rows: Vec<CalibrationOutcomeRow> = pending
+            .into_iter()
+            .enumerate()
+            .map(|(i, row)| CalibrationOutcomeRow {
+                id: i as i64 + 1,
+                provider: row.provider,
+                ticker: row.ticker,
+                predicted: row.predicted,
+                confidence: row.confidence,
+                outcome: row.outcome,
+                pnl: row.pnl,
+                ts: row.ts,
+            })
+            .collect();
+        let mut restored = PredictionTracker::new();
+        restored.load_outcomes(&rows);
+        let restored_accuracy = restored.provider_accuracy("technical");
+        let first_accuracy = tracker.provider_accuracy("technical");
+        assert!((restored_accuracy - first_accuracy).abs() < 1e-12);
+        assert_eq!(
+            restored.calibrate("technical", 0.9),
+            tracker.calibrate("technical", 0.9)
+        );
+        assert!(restored.take_pending_outcomes().is_empty());
     }
 }

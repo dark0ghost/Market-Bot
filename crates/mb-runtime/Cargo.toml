@@ -8,10 +8,12 @@ license.workspace = true
 publish = false
 
 [dependencies]
+async-trait = "0.1"
 mb-core = { workspace = true }
 mb-analysis = { workspace = true }
 mb-broker = { workspace = true }
 mb-research = { workspace = true }
+mb-store = { workspace = true }
 mb-decision = { workspace = true }
 mb-execution = { workspace = true }
 mb-config = { workspace = true }
@@ -23,10 +25,15 @@ llm-pipeline = { workspace = true }
 t-invest-sdk = "0.18.0"
 tokio = { workspace = true, features = ["full"] }
 anyhow = { workspace = true }
+serde_json = { workspace = true }
 chrono = { version = "0.4.38", features = ["serde"] }
 log = "0.4.22"
+tracing = { workspace = true }
 prost-types = "0.14.3"
 
 [lib]
 name = "mb_runtime"
 path = "src/lib.rs"
+
+[dev-dependencies]
+serde_json = { workspace = true }

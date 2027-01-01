@@ -1,8 +1,7 @@
 use super::news::Sentiment;
 use anyhow::Result;
 use async_trait::async_trait;
-use llm_pipeline::LlmProvider;
-use llm_pipeline::OllamaProvider;
+use llm_pipeline::{ChatProvider, ChatRequest};
 use std::sync::Arc;
 
 /// Trait abstracting news sentiment analysis (Ollama or FinBERT).
@@ -14,18 +13,43 @@ pub trait NewsSentimentAnalyzer: Send + Sync {
         company_name: &str,
         news_items: &[NewsItem],
     ) -> Result<BatchSentimentResult>;
+
+    /// Model identity stored with every persisted sentiment score (plan 09,
+    /// stage C): which model produced a label must be readable later.
+    fn model_info(&self) -> (&str, &str) {
+        ("unknown", "0")
+    }
 }
 
 /// Service for LLM news analysis
 pub struct NewsLlmService {
-    llm_provider: Arc<OllamaProvider>,
+    llm_provider: Arc<dyn ChatProvider>,
+    model_name: String,
+    call_timeout: std::time::Duration,
 }
 
 impl NewsLlmService {
-    pub fn new(llm_provider: OllamaProvider) -> Self {
+    pub fn new(llm_provider: Arc<dyn ChatProvider>, model_name: impl Into<String>) -> Self {
         NewsLlmService {
-            llm_provider: Arc::new(llm_provider),
+            llm_provider,
+            model_name: model_name.into(),
+            call_timeout: llm_pipeline::DEFAULT_CALL_TIMEOUT,
         }
+    }
+
+    /// Per-request wall-clock budget from the config (plan 09, stage E).
+    pub fn with_call_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.call_timeout = timeout;
+        self
+    }
+
+    /// One chat call with the thinking blocks stripped before parsing.
+    async fn complete(&self, prompt: String) -> Result<String> {
+        let response = self
+            .llm_provider
+            .chat(ChatRequest::user_prompt(prompt, self.call_timeout))
+            .await?;
+        Ok(llm_pipeline::strip_think_blocks(&response.content))
     }
 
     /// Analyze news sentiment
@@ -36,8 +60,8 @@ impl NewsLlmService {
     ) -> Result<NewsSentimentResult> {
         let prompt = self.build_sentiment_prompt(title, content);
 
-        let response = self.llm_provider.send_message(prompt).await?;
-        let result = self.parse_sentiment_response(&response.message.content)?;
+        let content = self.complete(prompt).await?;
+        let result = self.parse_sentiment_response(&content)?;
 
         Ok(result)
     }
@@ -51,8 +75,8 @@ impl NewsLlmService {
     ) -> Result<BatchSentimentResult> {
         let prompt = self.build_batch_prompt(ticker, company_name, news_items);
 
-        let response = self.llm_provider.send_message(prompt).await?;
-        let result = self.parse_batch_response(&response.message.content)?;
+        let content = self.complete(prompt).await?;
+        let result = self.parse_batch_response(&content)?;
 
         Ok(result)
     }
@@ -215,6 +239,28 @@ impl NewsSentimentAnalyzer for NewsLlmService {
         self.analyze_news_batch(ticker, company_name, news_items)
             .await
     }
+
+    fn model_info(&self) -> (&str, &str) {
+        ("ollama", &self.model_name)
+    }
+}
+
+/// The gateway-off stand-in (plan 09, stage E): answers with an error, which
+/// the news pipeline already tolerates by falling back to the base analysis.
+/// Decisions go rule-based and research stays off when the transport is not
+/// built at all.
+pub struct DisabledSentiment;
+
+#[async_trait]
+impl NewsSentimentAnalyzer for DisabledSentiment {
+    async fn analyze_news_batch(
+        &self,
+        _ticker: &str,
+        _company_name: &str,
+        _items: &[NewsItem],
+    ) -> Result<BatchSentimentResult> {
+        Err(anyhow::anyhow!("LLM gateway is disabled"))
+    }
 }
 
 /// Parse a JSON object out of an LLM reply, or `Err` when there is none.
@@ -287,11 +333,14 @@ mod tests {
     use llm_pipeline::OllamaProvider;
 
     fn service() -> NewsLlmService {
-        NewsLlmService::new(OllamaProvider::new(
-            "test-model".to_string(),
-            "http://localhost".to_string(),
-            11434,
-        ))
+        NewsLlmService::new(
+            std::sync::Arc::new(OllamaProvider::new(
+                "test-model".to_string(),
+                "http://localhost".to_string(),
+                11434,
+            )),
+            "test-model",
+        )
     }
 
     #[test]

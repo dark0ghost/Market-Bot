@@ -67,6 +67,7 @@ pub fn signal_to_decision(ctx: &DecisionContext, signal: &Signal) -> agent::Trad
         current_price: ctx.current_price,
         order_type,
         fixed_quantity,
+        signal_computed_at: None,
     }
 }
 
@@ -116,6 +117,7 @@ pub fn supervisor_decision_to_trading(
         time_horizon: agent::TimeHorizon::Medium,
         current_position: ctx.current_position.as_ref().map(|p| p.quantity),
         current_price: price,
+        signal_computed_at: None,
     }
 }
 

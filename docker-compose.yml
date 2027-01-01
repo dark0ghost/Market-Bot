@@ -12,6 +12,23 @@ services:
         condition: service_started
     restart: unless-stopped
 
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      - POSTGRES_USER=market_bot
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-market_bot}
+      - POSTGRES_DB=market_bot
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U market_bot -d market_bot"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
   redis:
     image: redis:7-alpine
     command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}"]
@@ -60,6 +77,28 @@ services:
         reservations:
           memory: 4g
 
+  # Local llama.cpp server (plan 09, stage E): an OpenAI-compatible decision
+  # provider next to the bot. The GGUF comes from --hf-repo (set
+  # LLAMACPP_HF_REPO in .env, e.g. user/fin-expert-GGUF:Q4_K_M). VRAM budget:
+  # FinBERT runs in-process in the bot and the train service takes the rest,
+  # so this service gets exactly one GPU and a bounded KV cache.
+  llamacpp:
+    image: ghcr.io/ggml-org/llama.cpp:server-cuda
+    command:
+      ["--hf-repo", "${LLAMACPP_HF_REPO:?set LLAMACPP_HF_REPO in .env}",
+       "--alias", "fin-expert", "--host", "0.0.0.0", "--port", "9931",
+       "-ngl", "99", "--cache-ram", "8192"]
+    ports:
+      - "127.0.0.1:9931:9931"
+    restart: unless-stopped
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
   # Trading bot. Mount a real account.json (never commit keys); for the
   # dashboard inside the container set dashboard.host = "0.0.0.0" in the
   # config and pass DASHBOARD_TOKEN, otherwise keep it loopback-only.
@@ -72,6 +111,7 @@ services:
       - RUST_LOG=${RUST_LOG:-info}
       - DASHBOARD_TOKEN=${DASHBOARD_TOKEN:-}
       - LOG_FILE=/app/data/bot.log
+      - DATABASE_URL=${DATABASE_URL:-postgres://market_bot:market_bot@postgres:5432/market_bot}
     volumes:
       # Contains account.json; gitignored — keep real credentials out of git.
       - ./trader-bot/config:/app/config:ro
@@ -88,10 +128,13 @@ services:
     depends_on:
       redis:
         condition: service_started
+      postgres:
+        condition: service_healthy
     restart: unless-stopped
 
 volumes:
   perplexica_data:
+  postgres_data:
   redis_data:
   ollama_models:
   huggingface_cache:

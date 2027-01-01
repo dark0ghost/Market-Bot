@@ -1,42 +1,18 @@
+//! The grid engine (plan 09, stage D), moved here from `mb-strategy`:
+//! level calculation, the order-placing [`GridExecutor`] and the
+//! self-cycling [`GridBot`] task. Level/state types live in `mb-core`.
+
+mod bot;
+mod executor;
+
+pub use bot::{GridBot, GridBotConfig};
+pub use executor::{GridBook, GridExecutor, GridOrderResult, RebalanceResult};
+
+use anyhow::Result;
+use async_trait::async_trait;
 use mb_config::GridConfig;
-use serde::{Deserialize, Serialize};
+use mb_core::{Broker, GridLevel, GridState, OrderSide, Signal, Strategy, StrategyKind};
 
-/// Grid level
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GridLevel {
-    /// Level price
-    pub price: f64,
-    /// Order type: Buy or Sell
-    pub order_type: OrderSide,
-    /// Level index (0 - lowest)
-    pub level_index: u32,
-}
-
-/// Order side
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub enum OrderSide {
-    Buy,
-    Sell,
-}
-
-/// Grid strategy state
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GridState {
-    /// Instrument ticker
-    pub ticker: String,
-    /// Instrument FIGI
-    pub figi: String,
-    /// All grid levels
-    pub levels: Vec<GridLevel>,
-    /// Active orders (level indices)
-    pub active_orders: Vec<u32>,
-    /// Filled orders (level indices)
-    pub filled_orders: Vec<u32>,
-    /// Current price
-    pub current_price: f64,
-}
-
-/// Grid strategy
 pub struct GridStrategy {
     config: GridConfig,
 }
@@ -141,9 +117,6 @@ impl GridStrategy {
 }
 
 // ─── Strategy trait implementation ────────────────────────────────
-use anyhow::Result;
-use async_trait::async_trait;
-use mb_core::*;
 
 #[async_trait]
 impl Strategy for GridStrategy {
@@ -216,6 +189,7 @@ mod tests {
             grid_levels: 11,
             order_size: 10,
             grid_ratio: 0.5,
+            restart: Default::default(),
         };
 
         let strategy = GridStrategy::new(config);
@@ -236,6 +210,7 @@ mod tests {
             grid_levels: 11,
             order_size: 10,
             grid_ratio: 0.5,
+            restart: Default::default(),
         };
 
         let strategy = GridStrategy::new(config);

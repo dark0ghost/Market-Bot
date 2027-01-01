@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use crate::{AppState, feed::AnalysisSnapshot, is_paused};
-use mb_core::{OrderResponse, PortfolioView};
+use mb_core::{OrderAction, OrderResponse, OrderStatus, PortfolioView};
 use mb_decision::agent::DecisionRecord;
 
 #[derive(Serialize)]
@@ -114,6 +114,9 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
   <h2>Analysis</h2>
   <table><thead><tr><th>Ticker</th><th>Price</th><th>Regime</th><th>Trend</th><th>RSI</th><th>Rec</th><th>News</th><th>Decision</th></tr></thead><tbody id="analysis"></tbody></table>
 
+  <h2>Equity curve</h2>
+  <pre id="equity">Loading…</pre>
+
   <h2>Portfolio</h2>
   <pre id="portfolio">Loading…</pre>
 
@@ -126,7 +129,7 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
 
   async function refresh() {
     try {
-      const [status, brokers, strategies, portfolio, positions, orders, decisions, analysis, research] = await Promise.all([
+      const [status, brokers, strategies, portfolio, positions, orders, decisions, analysis, research, equity] = await Promise.all([
         fetch('/api/status', auth).then(r => r.json()),
         fetch('/api/brokers', auth).then(r => r.json()),
         fetch('/api/strategies', auth).then(r => r.json()),
@@ -136,6 +139,7 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
         fetch('/api/decisions', auth).then(r => r.json()),
         fetch('/api/analysis', auth).then(r => r.json()),
         fetch('/api/research/metrics', auth).then(r => r.json()),
+        fetch('/api/equity', auth).then(r => r.json()),
       ]);
 
       $('version').textContent = status.version;
@@ -184,6 +188,14 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
       $('portfolio').textContent = JSON.stringify(portfolio.accounts, null, 2);
 
       const sign = (v) => (v >= 0 ? '+' : '') + fmt(v);
+      if (equity.length) {
+        const first = equity[0], last = equity[equity.length - 1];
+        const pnl = last.total_value - first.total_value;
+        $('equity').textContent = `${equity.length} point(s), ${first.ts} → ${last.ts}, ` +
+          `value ${fmt(first.total_value)} → ${fmt(last.total_value)}, PnL ${sign(pnl)}`;
+      } else {
+        $('equity').textContent = '—';
+      }
       $('positions').innerHTML = positions.positions.map(p =>
         `<tr><td>${p.broker}</td><td>${p.instrument}</td><td>${p.quantity}</td><td>${fmt(p.average_price)}</td><td>${fmt(p.current_price)}</td><td>${sign(p.pnl)}</td><td>${sign(p.pnl_pct)}</td></tr>`).join('')
         || '<tr><td colspan="7">—</td></tr>';
@@ -482,12 +494,82 @@ fn flatten_orders(results: Vec<(String, anyhow::Result<Vec<OrderResponse>>)>) ->
 }
 
 pub async fn orders(State(state): State<Arc<AppState>>) -> Json<OrdersResponse> {
+    // With a store the dashboard shows the journaled order history instead of
+    // live broker calls (plan 09, stage C); without one it falls back to the
+    // old live view.
+    if let Some(store) = &state.store {
+        match store.recent_orders(200).await {
+            Ok(rows) => return Json(orders_from_store(rows)),
+            Err(e) => log::warn!("dashboard: stored orders unavailable: {e:#}"),
+        }
+    }
     let results = futures::future::join_all(state.brokers.iter().map(|b| async move {
         let label = format!("{}/{}", b.name(), b.account_id());
         (label, b.get_orders(None).await)
     }))
     .await;
     Json(flatten_orders(results))
+}
+
+/// Map journaled order rows onto the dashboard's order shape.
+fn orders_from_store(rows: Vec<mb_store::OrderRow>) -> OrdersResponse {
+    let orders = rows
+        .into_iter()
+        .map(|row| {
+            let action = match row.side.as_str() {
+                "Sell" => OrderAction::Sell,
+                _ => OrderAction::Buy,
+            };
+            let status = match row.status.as_str() {
+                "Filled" => OrderStatus::Filled,
+                "PartiallyFilled" => OrderStatus::PartiallyFilled,
+                "Cancelled" => OrderStatus::Cancelled,
+                "Rejected" => OrderStatus::Rejected,
+                "Pending" => OrderStatus::Pending,
+                _ => OrderStatus::New,
+            };
+            let filled = matches!(status, OrderStatus::Filled);
+            BrokerOrder {
+                broker: row.account_id,
+                order: OrderResponse {
+                    order_id: row
+                        .broker_order_id
+                        .clone()
+                        .unwrap_or_else(|| row.id.to_string()),
+                    client_order_id: row.client_order_id,
+                    instrument: row.ticker,
+                    action,
+                    quantity: row.qty,
+                    filled_quantity: if filled { row.qty } else { 0 },
+                    price: row.price,
+                    avg_fill_price: if filled { row.price } else { None },
+                    status,
+                    created_at: row.created_at,
+                    message: String::new(),
+                    commission: 0.0,
+                },
+            }
+        })
+        .collect();
+    OrdersResponse {
+        orders,
+        unavailable: Vec::new(),
+    }
+}
+
+/// `GET /api/equity` — the journaled equity curve (plan 09, stage C). Empty
+/// when no database is configured.
+pub async fn equity(State(state): State<Arc<AppState>>) -> Json<Vec<mb_store::EquitySnapshotRow>> {
+    match &state.store {
+        Some(store) => match store.equity_curve(None, 1000).await {
+            Ok(rows) => Json(rows),
+            Err(e) => {
+                log::warn!("dashboard: equity curve unavailable: {e:#}");
+                Json(Vec::new())
+            }
+        },
+        None => Json(Vec::new()),
+    }
 }
 
 // ─── Decisions ────────────────────────────────────────────────────────
@@ -721,6 +803,56 @@ mod tests {
         );
         r.timestamp = ts;
         r
+    }
+
+    #[tokio::test]
+    async fn the_health_router_serves_the_bot_metrics_snapshot() {
+        use tower::ServiceExt as _;
+
+        let metrics = Arc::new(mb_research::metrics::BotMetrics::new());
+        metrics.record_tick(std::time::Duration::from_millis(42));
+        metrics.record_decision("Hold");
+
+        let response = crate::health_router(metrics)
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/metrics")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let snap: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(snap["ticks"], 1);
+        assert_eq!(snap["tick_avg_ms"], 42);
+        assert_eq!(snap["decisions"]["Hold"], 1);
+    }
+
+    #[test]
+    fn stored_orders_are_mapped_to_the_dashboard_shape() {
+        let now = chrono::Utc::now();
+        let out = orders_from_store(vec![mb_store::OrderRow {
+            id: 7,
+            account_id: "acc".into(),
+            ticker: "SBER".into(),
+            side: "Sell".into(),
+            order_type: "Market".into(),
+            qty: 10,
+            price: Some(100.0),
+            status: "Filled".into(),
+            client_order_id: None,
+            broker_order_id: Some("b1".into()),
+            created_at: now,
+        }]);
+        assert_eq!(out.orders.len(), 1);
+        assert_eq!(out.orders[0].broker, "acc");
+        assert_eq!(out.orders[0].order.order_id, "b1");
+        assert_eq!(out.orders[0].order.action, OrderAction::Sell);
+        assert_eq!(out.orders[0].order.status, OrderStatus::Filled);
+        assert_eq!(out.orders[0].order.filled_quantity, 10);
     }
 
     #[test]

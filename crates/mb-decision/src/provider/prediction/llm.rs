@@ -1,13 +1,12 @@
 use crate::agent::Action;
 use crate::provider::prediction::{Prediction, PredictionContext};
 use anyhow::Result;
-use llm_pipeline::LlmProvider;
-use llm_pipeline::OllamaProvider;
+use llm_pipeline::{ChatProvider, ChatRequest};
 use std::collections::HashMap;
 
 #[derive(Clone)]
 pub struct LlmPredictor {
-    llm_provider: OllamaProvider,
+    llm_provider: std::sync::Arc<dyn ChatProvider>,
     model_name: String,
 }
 
@@ -20,7 +19,7 @@ impl std::fmt::Debug for LlmPredictor {
 }
 
 impl LlmPredictor {
-    pub fn new(llm_provider: OllamaProvider, model_name: &str) -> Self {
+    pub fn new(llm_provider: std::sync::Arc<dyn ChatProvider>, model_name: &str) -> Self {
         LlmPredictor {
             llm_provider,
             model_name: model_name.to_string(),
@@ -29,9 +28,15 @@ impl LlmPredictor {
 
     pub async fn predict(&self, ctx: &PredictionContext) -> Result<Prediction> {
         let prompt = self.build_prompt(ctx);
-        let response = self.llm_provider.send_message(prompt).await?;
-        let content = &response.message.content;
-        self.parse_response(content, ctx)
+        let response = self
+            .llm_provider
+            .chat(ChatRequest::user_prompt(
+                prompt,
+                llm_pipeline::DEFAULT_CALL_TIMEOUT,
+            ))
+            .await?;
+        let content = llm_pipeline::strip_think_blocks(&response.content);
+        self.parse_response(&content, ctx)
     }
 
     fn build_prompt(&self, ctx: &PredictionContext) -> String {

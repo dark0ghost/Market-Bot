@@ -23,7 +23,7 @@ pub use fundamental::{
 };
 pub use fundamental_data::FundamentalDataService;
 pub use news::{NewsAnalyzer, NewsArticle, NewsSentiment, Sentiment};
-pub use news_llm::{NewsItem, NewsLlmService, NewsSentimentAnalyzer};
+pub use news_llm::{DisabledSentiment, NewsItem, NewsLlmService, NewsSentimentAnalyzer};
 pub use regime::{MarketRegime, RegimeDetector};
 pub use technical::{
     BollingerValues, MacdValues, Recommendation, TechnicalAnalysis, TechnicalAnalyzer, Trend,

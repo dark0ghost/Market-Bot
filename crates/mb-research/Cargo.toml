@@ -9,6 +9,8 @@ publish = false
 
 [dependencies]
 mb-core = { workspace = true }
+mb-analysis = { workspace = true }
+mb-config = { workspace = true }
 mb-mcp = { workspace = true }
 llm-pipeline = { workspace = true }
 # SQLite checkpoints are intentionally not enabled: `langgraph` 0.2.5 pins

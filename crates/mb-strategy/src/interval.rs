@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use crate::trading_calendar::TradingCalendar;
+use mb_core::TradingCalendar;
 use mb_core::*;
 
 /// Interval strategy per spec: executes a fixed action on a fixed schedule,

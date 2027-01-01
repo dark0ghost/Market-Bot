@@ -35,8 +35,8 @@ use crate::research_report::{
 };
 use crate::research_store_redis::RedisReportStore;
 use crate::retry::retry_async;
-use llm_pipeline::LlmProvider;
-use llm_pipeline::OllamaProvider;
+use llm_pipeline::{ChatProvider, ChatRequest};
+
 use mb_mcp::perplexica::PerplexicaSearcher;
 use std::time::Duration;
 
@@ -88,20 +88,33 @@ impl WebSearcher for PerplexicaWebSearcher {
 /// The LLM the graph reasons and synthesizes with.
 #[async_trait]
 pub trait ReportSynthesizer: Send + Sync {
-    async fn complete(&self, prompt: String) -> Result<String>;
+    async fn complete(&self, prompt: String) -> Result<Synthesis>;
 }
 
-/// Ollama behind the [`ReportSynthesizer`] port.
-pub struct OllamaSynthesizer {
-    ollama: OllamaProvider,
+/// What one synthesis call returned: the text and the provider's own token
+/// accounting when it reports one (plan 09, stage E replaces the
+/// "4 characters ≈ 1 token" estimate).
+#[derive(Debug, Clone)]
+pub struct Synthesis {
+    pub text: String,
+    pub usage: Option<llm_pipeline::TokenUsage>,
+}
+
+/// Any chat provider behind the [`ReportSynthesizer`] port.
+pub struct ChatSynthesizer {
+    provider: std::sync::Arc<dyn ChatProvider>,
     retry_attempts: u32,
     retry_backoff_ms: u64,
 }
 
-impl OllamaSynthesizer {
-    pub fn new(ollama: OllamaProvider, retry_attempts: u32, retry_backoff_ms: u64) -> Self {
-        OllamaSynthesizer {
-            ollama,
+impl ChatSynthesizer {
+    pub fn new(
+        provider: std::sync::Arc<dyn ChatProvider>,
+        retry_attempts: u32,
+        retry_backoff_ms: u64,
+    ) -> Self {
+        ChatSynthesizer {
+            provider,
             retry_attempts: retry_attempts.max(1),
             retry_backoff_ms,
         }
@@ -109,15 +122,27 @@ impl OllamaSynthesizer {
 }
 
 #[async_trait]
-impl ReportSynthesizer for OllamaSynthesizer {
-    async fn complete(&self, prompt: String) -> Result<String> {
+impl ReportSynthesizer for ChatSynthesizer {
+    async fn complete(&self, prompt: String) -> Result<Synthesis> {
         retry_async(
             self.retry_attempts,
             self.retry_backoff_ms,
             "research synthesis",
             || {
                 let prompt = prompt.clone();
-                async move { Ok(self.ollama.send_message(prompt).await?.message.content) }
+                async move {
+                    let response = self
+                        .provider
+                        .chat(ChatRequest::user_prompt(
+                            prompt,
+                            llm_pipeline::DEFAULT_CALL_TIMEOUT,
+                        ))
+                        .await?;
+                    Ok(Synthesis {
+                        text: response.content,
+                        usage: response.usage,
+                    })
+                }
             },
         )
         .await
@@ -386,9 +411,10 @@ impl ResearchGraph {
                             let mut ledger = deps.ledger.lock().unwrap_or_else(|e| e.into_inner());
                             ledger.refinements += 1;
                         }
-                        let refined = match deps.synth.complete(prompt).await {
-                            Ok(text) => {
-                                let line = text.lines().map(str::trim).find(|l| !l.is_empty());
+                        let refined_out = deps.synth.complete(prompt).await;
+                        let refined = match &refined_out {
+                            Ok(out) => {
+                                let line = out.text.lines().map(str::trim).find(|l| !l.is_empty());
                                 match line {
                                     Some(q) if q.len() > 3 && q.len() < 200 => q.to_string(),
                                     _ => format!("{ticker} latest quarterly results analyst reaction"),
@@ -399,7 +425,15 @@ impl ResearchGraph {
                                 format!("{ticker} latest quarterly results analyst reaction")
                             }
                         };
-                        let tokens = prompt_tokens + approx_tokens(&refined);
+                        // The provider's own usage wins over the estimate
+                        // (plan 09, stage E).
+                        let tokens = match refined_out {
+                            Ok(out) => out
+                                .usage
+                                .map(|u| u.total_tokens as i64)
+                                .unwrap_or(prompt_tokens + approx_tokens(&refined)),
+                            Err(_) => prompt_tokens,
+                        };
                         eprintln!("TRACE refine: refinements_in={} -> +1", input["refinements"].as_i64().unwrap_or(-1));
                         Ok(json!({
                             "queries_tried": [refined],
@@ -442,8 +476,16 @@ impl ResearchGraph {
                              confidence (0.0-1.0).\n\nMATERIAL:\n{body}"
                         );
                         let prompt_tokens = approx_tokens(&prompt);
-                        let response = deps.synth.complete(prompt).await.unwrap_or_default();
-                        let tokens = tokens + prompt_tokens + approx_tokens(&response);
+                        let response = deps.synth.complete(prompt).await;
+                        let tokens = tokens
+                            + match &response {
+                                Ok(out) => out
+                                    .usage
+                                    .map(|u| u.total_tokens as i64)
+                                    .unwrap_or(prompt_tokens + approx_tokens(&out.text)),
+                                Err(_) => prompt_tokens,
+                            };
+                        let response = response.map(|out| out.text).unwrap_or_default();
                         let parsed = llm_pipeline::extract_json_block(&response)
                             .ok()
                             .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
@@ -640,7 +682,7 @@ impl ResearchGraphRunner {
     pub async fn from_config(
         cfg: &crate::config::ResearchGraphConfig,
         perplexica: &crate::config::PerplexicaConfig,
-        ollama: OllamaProvider,
+        provider: std::sync::Arc<dyn ChatProvider>,
         metrics: Arc<ResearchMetrics>,
     ) -> Result<Self> {
         let searcher = PerplexicaSearcher::with_url(
@@ -653,8 +695,8 @@ impl ResearchGraphRunner {
             perplexica.retry_attempts,
             perplexica.retry_backoff_ms,
         ));
-        let synth: Arc<dyn ReportSynthesizer> = Arc::new(OllamaSynthesizer::new(
-            ollama,
+        let synth: Arc<dyn ReportSynthesizer> = Arc::new(ChatSynthesizer::new(
+            provider,
             perplexica.retry_attempts,
             perplexica.retry_backoff_ms,
         ));
@@ -831,8 +873,11 @@ mod tests {
 
     #[async_trait]
     impl ReportSynthesizer for StubSynth {
-        async fn complete(&self, _prompt: String) -> Result<String> {
-            Ok(self.reply.clone())
+        async fn complete(&self, _prompt: String) -> Result<Synthesis> {
+            Ok(Synthesis {
+                text: self.reply.clone(),
+                usage: None,
+            })
         }
     }
 

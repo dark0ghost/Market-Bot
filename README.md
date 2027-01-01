@@ -167,22 +167,25 @@ cargo run -p trader-bot -- --regression data/decisions.jsonl \
 
 ```json
 {
-  "type": "trading",
-  "credential": { "token": "..." },
+  "type": "trading_config",
+  "credential": { "token": "YOUR_TINKOFF_API_TOKEN" },
   "accounts": [
     {
       "account_id": "main",
       "instruments": [
         {
-          "figi": "TQBR",
-          "ticker": "TTECH",
-          "name": "Т-Технологии",
+          "figi": "BBG004730N88",
+          "ticker": "SBER",
+          "name": "Сбербанк",
           "enabled": true,
           "max_position_pct": 0.15,
           "analysis_config": {
-            "check_news": true,
+            "check_news": false,
             "technical_analysis": true,
-            "fundamental_analysis": true
+            "fundamental_analysis": false,
+            "news_sources": [],
+            "technical_indicators": ["rsi", "macd"],
+            "fundamental_metrics": []
           }
         }
       ],
@@ -191,13 +194,22 @@ cargo run -p trader-bot -- --regression data/decisions.jsonl \
         "parameters": {
           "interval_size": "1h",
           "days_back_to_consider": 30,
-          "check_interval": 60
+          "quantity_limit": 10,
+          "check_interval": 60,
+          "interval_config": {
+            "interval_seconds": 3600,
+            "action": "Buy",
+            "quantity": 1,
+            "order_type": "Market"
+          }
         }
       },
       "risk_management": {
-        "max_loss_pct": 0.05,
-        "take_profit_pct": 0.10,
-        "stop_loss_pct": 0.03
+        "max_loss_pct": 5.0,
+        "take_profit_pct": 10.0,
+        "stop_loss_pct": 3.0,
+        "max_open_positions": 3,
+        "min_balance_reserve": 1000.0
       }
     }
   ],
@@ -205,10 +217,24 @@ cargo run -p trader-bot -- --regression data/decisions.jsonl \
   "llm_config": {
     "model": "fin-expert",
     "host": "http://localhost",
-    "port": 11435
+    "port": 11434
   }
 }
 ```
+
+Полный рабочий пример — [`example/config/account.example.json`](example/config/account.example.json).
+
+Новости, фундаментал и research (Perplexica) — входы только стратегии `ai`. Остальные стратегии решают по цене: для них `check_news` и `fundamental_analysis` на решения не влияют, а `ai_config` с `use_llm: true`, `use_perplexica: true` или `decision_mode: "supervisor"` — ошибка при загрузке конфига.
+
+Состояние рестарта пишется в `state_dir` (`data/state` по умолчанию): открытые позиции с их стоп-ордерами, якорь дневного убытка и книга каждой сетки переживают перезапуск процесса. Ордера на инструменте сетки, которых нет в её книге (например, оставшиеся после сбоя), обрабатывает `grid_config.restart`: `"cancel"` (умолчание, отменить перед установкой сетки) или `"keep"` (оставить и предупредить).
+
+С включённым `[db]` (`db.enabled: true` и `DATABASE_URL` в окружении) состояние, калибровка и история живут в Postgres: миграции применяются при старте. Медленный проход пишет сырые новости (дедуп по GUID/хешу заголовка), сентимент с моделью и версией, а также снапшот сигналов; тик журналирует решения со снимком контекста (решение повторяется на записанном снапшоте), ордера, филлы, эквити и ценовые сэмплы. `PredictionTracker` загружает `calibration_outcomes` при старте и пишет новые исходы; фановый лейблер раз в минуту считает форвард-доходности новостей на горизонтах `1h`/`1d`. Дашборд берёт историю ордеров (`/api/orders`) и кривую эквити (`/api/equity`) из БД вместо live-запросов к брокеру. Без БД (или при недоступности Postgres) бот работает как раньше: состояние в `state_dir`, история в памяти. Выгрузка меток для `training/data_collection/agreement.py`: `trader-bot --export-labels labels.jsonl`. Структурированный поток решений пишется в JSONL (`TRACING_FILE`, по
+умолчанию `data/tracing.jsonl`; детализация — `TRACING_FILTER`): каждое решение
+несёт `account_id`, `ticker`, `decision_id`. Health-сервер отдаёт метрики
+(`длительность тика`, `латентность внешних вызовов по провайдеру`, `решения по
+действиям`, `эквити`) на `/metrics`.
+
+Быстрый тик (сверка, филлы, выходы, риск-гейт, ордера) не ждёт медленных источников: новости, сентимент, фундаментал и research для стратегии `ai` считаются медленным проходом по своему расписанию (`slow_pass_interval_secs`, конкурентно по инструментам, `slow_pass_concurrency`) и пишут снапшот, а тик читает его. Снапшот старше `signal_max_age_secs` игнорируется — решение принимается без этого входа. Каждый внешний вызов ограничен таймаутом: брокер (`broker_timeout_secs`), LLM (`llm_config.timeout_secs`), RSS/MOEX/Perplexica и HTTP-клиенты. Liveness — `/api/health`, готовность к торговле (брокеры отвечают, снапшоты не устарели) — `/api/ready` на дашборде.
 
 ### Параметры конфигурации
 
@@ -216,8 +242,44 @@ cargo run -p trader-bot -- --regression data/decisions.jsonl \
 |----------|-----|----------|
 | `mode` | string | "sandbox" или "prod" |
 | `strategy.strategy` | string | Тип стратегии |
-| `risk_management.max_loss_pct` | f64 | Макс. потеря от баланса |
-| `llm_config.model` | string | Модель для LLM-анализа |
+| `risk_management.max_loss_pct` | f64 | Дневной стоп убытка, % от баланса на начало дня (`5.0` = 5 %); `stop_loss_pct` и `take_profit_pct` — тоже проценты |
+| `llm_config.model` | string | Модель для LLM-решений и сентимента новостей; использует только стратегия `ai` |
+| `state_dir` | string | Каталог состояния рестарта (`data/state` по умолчанию): позиции, стопы, якорь дня, книга сетки |
+| `grid_config.restart` | string | Политика для ордеров вне книги сетки: `cancel` (умолчанию) или `keep` |
+| `broker_timeout_secs` | u64 | Таймаут одного вызова брокера, сек (по умолчанию 10) |
+| `llm_config.timeout_secs` | u64 | Таймаут одного вызова LLM, сек (по умолчанию 120) |
+| `signal_max_age_secs` | u64 | Максимальный возраст снапшота медленного прохода, сек (по умолчанию 900) |
+| `slow_pass_interval_secs` | u64 | Расписание медленного прохода на аккаунт, сек (по умолчанию 300) |
+| `slow_pass_concurrency` | usize | Сколько инструментов медленный проход считает одновременно (по умолчанию 2) |
+| `db.enabled` | bool | Включить Postgres-хранилище состояния и истории (по умолчанию `false` — файлы и память) |
+| `db.url_env` | string | Имя переменной окружения с URL Postgres (по умолчанию `DATABASE_URL`) |
+
+Секция `[llm]` (план 09, этап E) делает провайдера LLM конфигом, без правки кода:
+
+```json
+"llm": {
+  "enabled": true,
+  "providers": {
+    "llamacpp": { "kind": "openai_compatible", "base_url": "http://llamacpp:9931/v1", "model": "fin-expert", "timeout_ms": 5000 },
+    "ollama":   { "kind": "ollama", "host": "ollama", "port": 11434, "model": "fin-expert" },
+    "zai":      { "kind": "openai_compatible", "base_url": "https://api.z.ai/api/paas/v4", "model": "glm-5.4", "api_key_env": "ZAI_API_KEY", "timeout_ms": 30000, "allow_cloud": true }
+  },
+  "roles": {
+    "decision":  { "use": ["llamacpp", "zai"] },
+    "sentiment": { "use": ["llamacpp"] },
+    "research":  { "use": ["llamacpp", "zai"] }
+  }
+}
+```
+
+Роли — порядок fallback (`ChainedProvider` с breaker'ом: три неудачи подряд
+отключают провайдера на 30 с). Ключи — только через env (`api_key_env`), в
+конфиге их нет. Облачный эндпоинт требует явного `allow_cloud: true` — промпт
+решения несёт состояние портфеля. Глобальный выключатель: `LLM_DISABLED=1` или
+`"enabled": false` — транспорт не строится, AI-аккаунты уходят в rule-based,
+research выключен, при старте WARN перечисляет затронутые аккаунты. Легаси
+`llm_config {model, host, port}` продолжает работать как провайдер `ollama`
+для всех ролей; если задана `[llm]`, она имеет приоритет.
 
 ## 📈 Торговые стратегии
 
@@ -244,7 +306,7 @@ cargo run -p trader-bot -- --regression data/decisions.jsonl \
 
 ### 2. Interval Strategy
 
-Торговля на основе технического анализа и новостного фона.
+Торговля по расписанию: фиксированное действие (покупка или продажа заданного числа лотов, рыночным или лимитным ордером) через равные интервалы, независимо от состояния рынка. Вне торговых часов исполнение откладывается до открытия сессии. Расписание задаёт `interval_config`; без него действует умолчание — покупка 10 лотов раз в час.
 
 ```json
 {
@@ -252,18 +314,31 @@ cargo run -p trader-bot -- --regression data/decisions.jsonl \
   "parameters": {
     "interval_size": "1h",
     "days_back_to_consider": 30,
-    "check_interval": 60
+    "quantity_limit": 10,
+    "check_interval": 60,
+    "interval_config": {
+      "interval_seconds": 3600,
+      "action": "Buy",
+      "quantity": 1,
+      "order_type": "Market"
+    }
   }
 }
 ```
 
 ### 3. Momentum
 
-Торговля по тренду с использованием LLM для подтверждения.
+Торговля по тренду: пересечение скользящих средних, подтверждённое RSI. Золотой крест (быстрая выше медленной) — покупка, если RSI ещё не в зоне перекупленности; «смертельный крест» — продажа, если RSI не в зоне перепроданности. При `confirmation_bars > 0` гистограмма MACD должна совпадать с направлением сделки.
 
 ### 4. Mean Reversion
 
-Возврат к среднему с использованием Bollinger Bands.
+Возврат к среднему по Bollinger Bands с подтверждением RSI и фильтром по z-score: закрытие ниже нижней полосы при перепроданности — покупка, выше верхней при перекупленности — продажа. Статистически незначимые движения отсеиваются.
+
+### 5. Multi
+
+Взвешенное голосование rule-based стратегий (`momentum`, `mean_reversion`, `interval`); итог подводит `SignalAggregator`. Веса задаются в `multi_strategies`, по умолчанию все голосуют равноправно.
+
+> **ИИ — только для стратегии `ai`.** Новости, фундаментал и research (Perplexica) — входы одной стратегии `ai`. Стратегии 1–5 решают только по цене: их тик эти данные не запрашивает, даже если они включены у другого аккаунта. Флаги `use_llm: true`, `use_perplexica: true` или `decision_mode: "supervisor"` в `ai_config` такой стратегии — ошибка при загрузке конфига. Нужно решение с участием LLM — это режим `ai`; в режиме `decision_mode: "supervisor"` технический предиктор уже входит в ансамбль.
 
 ## 🔌 API и интеграции
 

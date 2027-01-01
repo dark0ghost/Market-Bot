@@ -30,6 +30,15 @@ pub struct AppState {
     /// Research pipeline counters (plan 08 observability); `None` when
     /// Perplexica is off, so the endpoint can say "disabled" instead of "zero".
     pub research_metrics: Option<Arc<mb_research::ResearchMetrics>>,
+    /// Snapshots written by the slow pass, for the readiness probe; `None`
+    /// when no account uses AI inputs.
+    pub signals: Option<Arc<dyn mb_research::SignalStore>>,
+    /// Maximum snapshot age the fast tick accepts; `/api/ready` fails when a
+    /// stored snapshot is older than this.
+    pub signal_max_age: std::time::Duration,
+    /// Postgres store (plan 09, stage C): orders history and equity curve are
+    /// served from here instead of live broker calls; `None` without a DB.
+    pub store: Option<Arc<dyn mb_store::Store>>,
 }
 
 /// Start the embedded Web dashboard.
@@ -46,6 +55,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/portfolio", get(routes::dashboard::portfolio))
         .route("/api/positions", get(routes::dashboard::positions))
         .route("/api/orders", get(routes::dashboard::orders))
+        .route("/api/equity", get(routes::dashboard::equity))
         .route("/api/decisions", get(routes::dashboard::decisions))
         .route("/api/analysis", get(routes::dashboard::analysis))
         .route(
@@ -55,6 +65,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/strategies", get(routes::dashboard::strategies_list))
         .route("/api/brokers", get(routes::dashboard::brokers_list))
         .route("/api/health", get(health))
+        .route("/api/ready", get(ready))
         .route(
             "/api/trading/pause",
             axum::routing::post(routes::dashboard::pause_trading),
@@ -117,17 +128,101 @@ async fn health() -> &'static str {
     "OK"
 }
 
+/// Readiness probe (plan 09, stage B): liveness says the process is up;
+/// readiness says it can trade — every broker answers and every signal
+/// snapshot the tick would read is within `signal_max_age`.
+async fn ready(
+    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
+) -> (StatusCode, axum::Json<serde_json::Value>) {
+    use std::time::Duration;
+
+    for broker in &state.brokers {
+        let probe = tokio::time::timeout(Duration::from_secs(2), broker.balance()).await;
+        let failure = match probe {
+            Ok(Ok(_)) => None,
+            Ok(Err(e)) => Some(format!("broker {}: {e}", broker.name())),
+            Err(_) => Some(format!("broker {}: timed out", broker.name())),
+        };
+        if let Some(reason) = failure {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                axum::Json(serde_json::json!({ "ready": false, "reason": reason })),
+            );
+        }
+    }
+
+    if let Some(store) = &state.signals {
+        let ages = tokio::time::timeout(Duration::from_secs(2), store.ages(chrono::Utc::now()))
+            .await
+            .map_err(|_| "signal store: timed out".to_string())
+            .and_then(|r| r.map_err(|e| format!("signal store: {e:#}")));
+        match ages {
+            Ok(ages) => {
+                if let Some((ticker, age)) = ages
+                    .into_iter()
+                    .find(|(_, age)| *age > state.signal_max_age)
+                {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        axum::Json(serde_json::json!({
+                            "ready": false,
+                            "reason": format!(
+                                "signal snapshot for {ticker} is {}s old (max {}s)",
+                                age.as_secs(),
+                                state.signal_max_age.as_secs()
+                            ),
+                        })),
+                    );
+                }
+            }
+            Err(reason) => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    axum::Json(serde_json::json!({ "ready": false, "reason": reason })),
+                );
+            }
+        }
+    }
+
+    (
+        StatusCode::OK,
+        axum::Json(serde_json::json!({ "ready": true })),
+    )
+}
+
 /// Minimal liveness endpoint for probes when the full dashboard is off
 /// (k8s liveness/readiness, compose healthchecks). Only `/api/health` and
 /// `/health` are served — no state, no auth, no trading surface.
-pub async fn start_health_server(host: &str, port: u16) -> anyhow::Result<()> {
-    let app = Router::new()
-        .route("/api/health", get(health))
-        .route("/health", get(health));
+pub async fn start_health_server(
+    host: &str,
+    port: u16,
+    metrics: Arc<mb_research::metrics::BotMetrics>,
+) -> anyhow::Result<()> {
+    let app = health_router(metrics);
     let listener = tokio::net::TcpListener::bind((host, port)).await?;
     log::info!("Health endpoint listening on {host}:{port}");
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+/// `GET /metrics` — the bot telemetry of plan 09 stage D (tick duration,
+/// provider latencies, decisions, last equity), no auth like `/api/health`:
+/// aggregates only, no tickers and no account ids.
+async fn metrics_snapshot(
+    axum::extract::State(metrics): axum::extract::State<Arc<mb_research::metrics::BotMetrics>>,
+) -> axum::Json<mb_research::metrics::BotMetricsSnapshot> {
+    axum::Json(metrics.snapshot())
+}
+
+/// The no-auth probe surface: liveness plus the bot telemetry of plan 09
+/// stage D. The router is a function so tests can query it without a socket.
+pub fn health_router(metrics: Arc<mb_research::metrics::BotMetrics>) -> Router {
+    Router::new()
+        .route("/api/health", get(health))
+        .route("/health", get(health))
+        .route("/metrics", get(metrics_snapshot))
+        .route("/api/metrics", get(metrics_snapshot))
+        .with_state(metrics)
 }
 
 /// Status to answer instead of the handler, or `None` to let the request through.
@@ -152,6 +247,7 @@ fn reject(
     if let Some(token) = token
         && path.starts_with("/api/")
         && path != "/api/health"
+        && path != "/api/ready"
     {
         let given = header(header::AUTHORIZATION)
             .and_then(|v| v.strip_prefix("Bearer "))
@@ -177,6 +273,7 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
+    use mb_research::SignalStore;
     use tower::ServiceExt;
 
     fn test_state(metrics: Option<Arc<mb_research::ResearchMetrics>>) -> Arc<AppState> {
@@ -189,7 +286,20 @@ mod tests {
             analysis: AnalysisFeed::new(),
             mode: "sandbox".to_string(),
             research_metrics: metrics,
+            signals: None,
+            signal_max_age: std::time::Duration::from_secs(900),
+            store: None,
         })
+    }
+
+    fn test_state_with_signals(
+        signals: Arc<dyn mb_research::SignalStore>,
+        signal_max_age: std::time::Duration,
+    ) -> Arc<AppState> {
+        let mut state = Arc::try_unwrap(test_state(None)).ok().expect("sole owner");
+        state.signals = Some(signals);
+        state.signal_max_age = signal_max_age;
+        Arc::new(state)
     }
 
     /// GET with the token when the environment sets one, so the test does not
@@ -235,6 +345,52 @@ mod tests {
         assert_eq!(json["enabled"], false);
         assert_eq!(json["runs"], 0);
         assert_eq!(json["refresh_failures"], 0);
+    }
+
+    #[tokio::test]
+    async fn readiness_is_ok_with_no_brokers_and_no_signals() {
+        let (status, json) = get_json(router(test_state(None)), "/api/ready").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["ready"], true);
+    }
+
+    #[tokio::test]
+    async fn readiness_fails_on_a_stale_signal_snapshot() {
+        let store = Arc::new(mb_research::MemorySignalStore::new());
+        store
+            .save(&mb_research::SignalSnapshot {
+                ticker: "SBER".to_string(),
+                computed_at: chrono::Utc::now() - chrono::Duration::hours(1),
+                news: None,
+                fundamentals: None,
+                research: None,
+            })
+            .await
+            .unwrap();
+        let state = test_state_with_signals(store, std::time::Duration::from_secs(300));
+        let (status, json) = get_json(router(state), "/api/ready").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(json["ready"], false);
+        assert!(json["reason"].as_str().unwrap().contains("SBER"), "{json}");
+    }
+
+    #[tokio::test]
+    async fn readiness_accepts_a_fresh_signal_snapshot() {
+        let store = Arc::new(mb_research::MemorySignalStore::new());
+        store
+            .save(&mb_research::SignalSnapshot {
+                ticker: "SBER".to_string(),
+                computed_at: chrono::Utc::now(),
+                news: None,
+                fundamentals: None,
+                research: None,
+            })
+            .await
+            .unwrap();
+        let state = test_state_with_signals(store, std::time::Duration::from_secs(300));
+        let (status, json) = get_json(router(state), "/api/ready").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["ready"], true);
     }
 
     fn headers(pairs: &[(header::HeaderName, &str)]) -> HeaderMap {

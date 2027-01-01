@@ -6,6 +6,216 @@
 
 ### Изменено
 
+#### Рестарт-безопасность (план 09, этап A)
+- Трейт `Broker` обрёл `get_stop_orders(instrument)` и `cancel_stop_order(id)`:
+  у T-Invest стопы — отдельный сервис, и обычный `cancel_order` их не доставал,
+  поэтому после закрытия позиции по решению трекера родственный стоп оставался
+  жить и мог развернуть экспозицию. T-Invest реализует оба метода; Mock
+  перечисляет свои отложенные стопы; Finam работает через обычную отмену
+  (умолчание трейта).
+- Открытые позиции трекера с их стоп-id, якорь дневного убытка и книга каждой
+  сетки переживают рестарт: зеркалятся в `state_dir` (`data/state` по
+  умолчанию; `positions.json`, `day_start.json`, `grid-<figi>.json` на аккаунт),
+  запись атомарная (temp → rename).
+- Сетка на рестарте продолжается из своей книги, а не дублируется: живые
+  ордера остаются на уровнях, исполненные за время простоя получают встречный
+  ордер при первом ребалансе. Ордера на инструменте, которых нет в книге,
+  обрабатывает `grid_config.restart`: `"cancel"` (умолчание) или `"keep"`.
+- `run_grid_account` передаёт рисковые лимиты аккаунта в сетку: раньше гейт
+  плана 01 до сетки не дотащили, и она торговала без дневного стопа убытка,
+  лимита позиций и резерва баланса.
+- Тик сверяет стопы с брокером после первого успешного `sync` и отменяет
+  осиротевшие стопы позиций, закрытых на стороне брокера.
+- Тесты: сценарий рестарта на тиках (`run_ai_account` + `MockBroker`),
+  направленность стопов Mock-а (TP срабатывает на росте — раньше любой
+  Sell-стоп триггерился на падении), книга сетки, якорь дня; 522 теста.
+
+#### Таймауты и разделение циклов (план 09, этап B)
+- Каждый внешний вызов ограничен таймаутом. Брокер: декоратор `TimedBroker`
+  в `mb-runtime` оборачивает `Arc<dyn Broker>` (одна обёртка для всех брокеров,
+  `broker_timeout_secs`, по умолчанию 10 с); таймаут — ошибка, вызывающие
+  закрываются (fail closed), а сверка на следующем тике замечает, что брокер
+  исполнил. LLM: `OllamaProvider::with_timeout` (`llm_config.timeout_secs`,
+  по умолчанию 120 с) — зависший Ollama возвращает ошибку, а не держит тик;
+  таймауты также у HTTP-клиента Finam и сетевого логгера.
+- RSS-фиды запрашиваются конкурентно (`join_all`); неудачный фид кешируется
+  негативно на 60 с (успешный — на 300 с), поэтому упавший фид не дёргается
+  каждым инструментом на каждом тике.
+- `use_finbert` и `use_perplexica` — per-account: сервис создаётся, если его
+  запросил хоть один `ai`-аккаунт, а каждый аккаунт пользуется им только по
+  своему флагу (раньше флаги брались у первого аккаунта на все).
+- Тик `run_ai_account` разделён на быстрый и медленный. Быстрый (сверка,
+  филлы, выходы, риск-гейт, ордера) последователен и не ждёт RSS, Perplexica
+  или LLM. Медленный проход (`run_slow_pass`, `mb-runtime/src/slow_pass.rs`)
+  идёт своей задачей по расписанию `slow_pass_interval_secs`, конкурентно по
+  инструментам с семафором `slow_pass_concurrency`, и пишет
+  `SignalSnapshot { ticker, computed_at, news, fundamentals, research }` в
+  `SignalStore`.
+- `SignalStore` (трейт рядом с `ResearchStore` в `mb-research`): реализации
+  `MemorySignalStore` (по умолчанию) и `RedisSignalStore` (TTL =
+  `signal_max_age_secs`, подключается, когда включён research graph на Redis).
+  Снапшот старше `signal_max_age_secs` тик игнорирует (решение без входа,
+  WARN с возрастом); `computed_at` попадает в `DecisionRecord` и выгрузку
+  датасета.
+- `/api/ready` рядом с liveness: брокеры отвечают в пределах 2 с, ни один
+  снапшот не старше `signal_max_age_secs`; иначе 503 с причиной.
+- Тесты: `TimedBroker` (зависший `balance` ограничен), таймаут Ollama на
+  зависшем сервере, негативный кеш RSS, снапшоты (memory/Redis roundtrip),
+  медленный проход только для `ai`, тик читает снапшот / без снапшота /
+  устаревший снапшот игнорируется, зависший LLM не держит тик, `/api/ready`;
+  538 тестов (10 ignored — живые интеграции).
+
+#### Postgres: состояние и данные «как было в момент T» (план 09, этап C)
+- Новый workspace-крейт `mb-store` (чистый Rust-драйвер `tokio-postgres`, без
+  C-зависимостей): `Store` trait, `PostgresStore` с миграциями при старте,
+  `MemoryStore` для тестов и `PostgresSyncClient` для синхронного
+  `runtime_state`. Таблицы: `runtime_state`, `news_items`, `sentiment_scores`,
+  `decisions`, `orders`, `fills`, `equity_snapshots`, `calibration_outcomes`,
+  `signal_snapshots`, `price_samples`, `outcome_labels`.
+- Конфиг `[db]`: `enabled` (по умолчанию `false`), `url_env` (по умолчанию
+  `DATABASE_URL`). Без БД или при ошибке подключения бот продолжает работать
+  как раньше (предупреждение в лог). С включённой БД `positions.json`,
+  `day_start.json` и книги сеток переезжают в `runtime_state(account_id, key)`
+  с однократной миграцией существующих JSON-файлов.
+- Медленный проход пишет сырые новости (дедуп по GUID/хешу заголовка, тикеры
+  в `tickers[]`), сентимент с моделью и версией (`finbert-onnx`/`ollama`) и
+  снапшот сигналов; тик журналирует решения с `DecisionSnapshot` (контекст
+  на момент решения), ордера, филлы, эквити и ценовые сэмплы.
+- `PredictionTracker`/`SupervisorAgent` загружают `calibration_outcomes` при
+  старте и записывают новые исходы (подписи: тикер, предсказание, уверенность,
+  результат, PnL).
+- Метки исходов: фоновый лейблер раз в минуту строит форвард-доходности
+  «новость × тикер» на горизонтах `1h`/`1d` по `price_samples`;
+  `trader-bot --export-labels labels.jsonl` отдаёт оба вида меток, а
+  `training/data_collection/agreement.py` печатает согласованность сентимента
+  (LLM/FinBERT) с исходом по горизонтам.
+- Replay решений на записанных снапшотах: `DecisionRecord`/датасет и журнал
+  решений хранят контекст и путь решения (`rule`/`llm`/`supervisor`);
+  `--regression` и `replay_payload` повторяют решение на тех же входах.
+- Дашборд: `/api/orders` при включённой БД отдаёт журнал ордеров вместо
+  live-запросов к брокеру, добавлен `/api/equity` (кривая эквити/PnL).
+- `docker-compose.yml`: сервис `postgres:16-alpine` с healthcheck и томом
+  `postgres_data`, `DATABASE_URL` у `bot`; `.gitignore` — `data/state/`.
+- Тесты: `mb-store` (дедуп новостей, roundtrip журнала, форвард-доходности и
+  лейблер, экспорт меток), `mb-config` (`[db]`), `mb-execution` (backend
+  состояния и миграция JSON), `mb-runtime` (журнал тика, персист новостей,
+  replay снапшота), `mb-api` (история ордеров из стора).
+
+#### LLM-шлюз: OpenAI-совместимый транспорт (план 09, этап E)
+- Новый контракт `ChatProvider` в `llm-pipeline`: `ChatRequest`
+  (сообщения, `response_format` Text/JsonObject/JsonSchema, temperature,
+  max_tokens, обязательный таймаут в запросе), `ChatResponse` (контент,
+  отделённый `reasoning_content`, токены, латентность, фактическая модель),
+  `LlmError` (Timeout / RateLimited с Retry-After / Server / BadResponse /
+  Network). Типы `ollama_rs` больше не выходят из крейта; старые
+  `LlmProvider`/`LlmQuery`/`OllamaQuery` удалены.
+- `OpenAiCompatibleProvider` — один транспорт для llama.cpp, z.ai и
+  OpenRouter: Bearer из env, `response_format` по возможностям модели
+  (схема деградирует в json_object), 429 с `Retry-After`, 5xx с
+  backoff + jitter, вырезание `<think>…</think>` до `extract_json_block`.
+- Конфиг `[llm]`: именованные провайдеры и роли (decision / sentiment /
+  research) с порядком fallback; `ChainedProvider` с breaker'ом (три
+  неудачи подряд — cooldown 30 с). `allow_cloud` — явное согласие на
+  облачный эндпоинт (в промпте решения состояние портфеля); без него
+  конфиг не валидируется. Ключи только через env (`api_key_env`).
+- Выключатель `LLM_DISABLED=1` / `[llm].enabled = false`: транспорт не
+  строится, AI-аккаунты уходят в rule-based, research выключен, при
+  старте WARN перечисляет затронутые аккаунты. Легаси `llm_config`
+  продолжает работать как провайдер `ollama` для всех ролей; `[llm]`
+  при наличии имеет приоритет.
+- Токен-гейт research берёт `usage` из ответа провайдера вместо оценки
+  «4 символа = токен», когда транспорт его отдаёт.
+- `--llm <provider>` для `--regression`: оценка провайдера на одном
+  датасете — совпадение действий, доля брака JSON, p50/p95 латентности,
+  токены и стоимость на решение (`LLM_COST_PER_1M_TOKENS`); замеры
+  снимает `MeteredChatProvider`.
+- Python-разметка (`collect.py`) переведена на тот же OpenAI-интерфейс:
+  `LLM_BASE_URL`/`LLM_API_KEY`/`LLM_MODEL` через env; Ollama `/v1`
+  работает без изменений.
+- compose: сервис `llamacpp` (`llama-server --hf-repo … --alias
+  fin-expert`, одна GPU, ограниченный KV-кэш, репозиторий GGUF — через
+  `LLAMACPP_HF_REPO` в .env).
+- Тесты на самописном HTTP-стабе: успех (формы ответов GLM и OpenRouter),
+  429, устойчивый 5xx, таймаут, обрезанный ответ, деградация схемы;
+  цепочка: fallback, breaker, пустая цепочка; замерщик.
+
+#### Слои крейтов и наблюдаемость (план 09, этап D)
+- `mb-config` — лист: `PerplexicaConfig`/`ModelConfig` (из `mb-mcp`) и
+  `ResearchGraphConfig` (из `mb-research`) переехали в него; старые модули
+  реэкспортируют, пути потребителей не изменились.
+- Сеточный движок (`GridStrategy`/`GridExecutor`/`GridBot`) переехал из
+  `mb-strategy` в `mb-execution::grid`; `GridLevel`/`GridState`/`OrderSide` и
+  `TradingCalendar` стали типами `mb-core`. В `mb-strategy` остался чистый
+  расчёт сигналов: `mb-broker` — dev-зависимость (MockBroker в тестах),
+  `mb-execution` и SDK-крейт убраны.
+- Проверка слоёв в тестах: `mb-config/tests/layering.rs` парсит
+  `[dependencies]` всех крейтов и падает при нарушении целевой формы
+  (листья `mb-core`/`mb-config`/`mb-store`/`llm-pipeline`/`mb-ml`;
+  `mb-strategy` без `mb-execution`/`mb-broker`).
+- Инжектируемый `Clock` (`mb-core`): `SystemClock` в проде, `FixedClock`
+  в тестах. Якорь дневного убытка (AI-цикл и сетка) ведёт себя по MSK-полуночи
+  (21:00 UTC), сессионный гейт и `opened_at` читают часы — граничные тесты
+  проходят ровно через 21:00 UTC и 18:44/18:45 MSK.
+- `mb-analysis`: HTTP-вызовы за трейтами `RssFetcher` и `MoexFetcher`
+  (прод-имплементации на прежнем reqwest-клиенте); разбор RSS и расчёт
+  мультипликаторов — чистые функции; тесты подают canned-тела без сети.
+- `tracing`: LogRouter остаётся единственным `log`-логгером и сам
+  пробрасывает записи в `tracing`; сабскрайбер пишет поток JSONL в
+  `TRACING_FILE` (`data/tracing.jsonl` по умолчанию, детализация —
+  `TRACING_FILTER`). Каждое решение emits structured event с `account_id`,
+  `ticker`, `decision_id` (id строки журнала), действием, уверенностью и
+  путём; сетка — те же поля для каждого выставленного уровня.
+- Метрики на health-сервере: `BotMetrics` (длительность тика, латентность
+  внешних вызовов по провайдеру с p50/p95 — `broker/<call>`,
+  `llm/decision`, `llm/supervisor_decide`, `rss/fetch` — решения по
+  действиям, последняя эквити); эндпоинты `/metrics` и `/api/metrics`.
+- Задачи дашборда и health-сервера под супервизией: падение рестартует
+  задачу с backoff (удвоение до 30 с, долгоживущий рестарт — с 1 с) и
+  ERROR в лог.
+- Сквозной тест: momentum-Buy проходит путь свечи → сигнал → решение →
+  MOEX-гейт (замороженные часы) → ордер на MockBroker → позиция в трекере
+  со стопами SL/TP, следующий тик держит, а не докупает.
+
+#### `use_llm` по умолчанию — `false`
+- Умолчание `ai_config.use_llm` было `true` в коде и `false` в документации
+  (ru/en). Теперь код соответствует документации и правилу тика «LLM only when
+  opted in»: LLM включается только явным `"use_llm": true` (решение владельца
+  2026-12-23).
+- **Изменение поведения.** Затронуты только `ai`-аккаунты, у которых есть
+  `ai_config` без поля `use_llm`, при заданном глобальном `llm_config`: они
+  переходят с LLM-решений на rule-based. Чтобы оставить LLM, поставьте
+  `"use_llm": true`. Аккаунты с явным флагом и аккаунты без `ai_config` не
+  меняются.
+- Следствие для лока ИИ: `ai_config` с одним `min_confidence` или
+  `memory_path` теперь допустим для любой стратегии — умолчание больше не
+  включает LLM, и сообщение валидации про «defaults to true» убрано.
+- При старте для каждого `ai`-аккаунта пишется фактический режим решений
+  (`Decisions: LLM (use_llm)` / `rule-based (...)` / `supervisor ensemble ...`) —
+  `decision_path` в `mb-runtime`.
+- Тесты: `use_llm_is_off_unless_set`, `bare_ai_config_suits_a_price_only_strategy`
+  (`mb-config`), `decision_path::names_the_effective_mode` (`mb-runtime`).
+
+#### Лок ИИ по стратегии (план 09, этап B)
+- ИИ-входы (новости и сентимент, фундаментал, research, LLM) — свойство типа
+  стратегии, а не набор флагов: `StrategyType::uses_ai_inputs` (`mb-config`)
+  равно `true` только для `ai`.
+- `TradingConfig::validate` отвергает `ai_config` с `use_llm: true`,
+  `use_perplexica: true` или `decision_mode: "supervisor"` на любой другой
+  стратегии (`grid`, `interval`, `momentum`, `mean_reversion`, `multi`) — все
+  проблемы списком. Такие флаги раньше молча игнорировались решением.
+- **Изменение поведения.** Конфиг, где у rule-стратегии стоят эти флаги,
+  перестаёт загружаться. Миграция: уберите их из `ai_config` или выставите
+  `false` / `"agent"`.
+- Тик rule-стратегий больше не запрашивает новости, LLM-сентимент,
+  фундаментал и Perplexica (`ai_inputs_for` в `mb-runtime`), что бы ни было
+  включено у других аккаунтов: решение их не читало, а латентностью платило.
+  `check_news`/`fundamental_analysis` на таких стратегиях теперь описывают
+  только дашборд и до медленного прохода (этап B плана 09) не вычисляются.
+- При старте — одна строка INFO на аккаунт: ценовой стратегии — что ИИ-входы
+  для неё не запрашиваются, `ai` — фактический режим решений.
+- Тесты: `mb-config` (валидация, serde-умолчание `use_llm`), `mb-runtime`
+  (тик `momentum`/`ai` через `run_ai_account` + `MockBroker`).
+
 #### Крейт `llm-pipeline` выделен из `trader-bot`
 - Транспорт и парсинг LLM (`OllamaProvider`, trait `LlmProvider`,
   `extract_json_block`) переехали в workspace-крейт
@@ -171,6 +381,17 @@
 - `t-invest-sdk` 0.17.0 → 0.18.0.
 - План 08: этапы 0–1 выполнены (контракт `ResearchReport`, граф `langgraph`
   0.2.5 in-process, Redis-хранилище отчётов, токен-гейт).
+
+### Исправлено
+
+#### README: пример конфига и описания стратегий
+- Пример `account.json` не загружался (не хватало обязательных полей
+  `analysis_config`, `quantity_limit`, `risk_management`), а риски были
+  записаны долями вместо процентов (`max_loss_pct: 0.05` — это 0.05 %).
+  Теперь пример проверяется тестом `readme_config_example`.
+- Описания стратегий обещали Interval «новостной фон», Momentum — «LLM для
+  подтверждения»; в коде этого нет — описания приведены к коду, добавлены
+  `multi` и правило «ИИ — только для стратегии `ai`».
 
 ## [Unreleased] - 2026-07-31
 

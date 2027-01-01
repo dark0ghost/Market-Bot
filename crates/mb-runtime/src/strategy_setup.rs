@@ -3,9 +3,9 @@
 use mb_config::{AccountConfig, StrategyType};
 use mb_core::Strategy;
 use mb_decision::agent::TradingAgent;
+use mb_execution::GridStrategy;
 use mb_strategy::{
-    AiStrategy, GridStrategy, IntervalStrategy, MeanReversionStrategy, MomentumStrategy,
-    MultiStrategy,
+    AiStrategy, IntervalStrategy, MeanReversionStrategy, MomentumStrategy, MultiStrategy,
 };
 use std::sync::Arc;
 
@@ -27,6 +27,7 @@ pub fn create_strategy(account: &AccountConfig, agent: Arc<TradingAgent>) -> Box
                         grid_levels: 11,
                         order_size: 10,
                         grid_ratio: 0.5,
+                        restart: Default::default(),
                     });
             Box::new(GridStrategy::new(cfg))
         }
@@ -95,11 +96,14 @@ pub async fn replay(cfg: &mb_config::TradingConfig, csv: &str) -> anyhow::Result
         .find(|i| i.enabled)
         .ok_or_else(|| anyhow::anyhow!("account has no enabled instrument"))?;
 
-    let agent = Arc::new(TradingAgent::new(
-        Box::new(mb_decision::agent::OllamaQuery::new(Default::default())),
-        "replay".to_string(),
-        None,
-    )?);
+    let agent = Arc::new(
+        TradingAgent::new(
+            Arc::new(llm_pipeline::OllamaProvider::default()),
+            "replay".to_string(),
+            None,
+        )
+        .expect("replay agent builds"),
+    );
     let strategy = create_strategy(account, agent);
     let bars = load_csv(std::path::Path::new(csv), &instrument.ticker)?;
     let env_bps = |k: &str| std::env::var(k).ok().and_then(|v| v.parse().ok());

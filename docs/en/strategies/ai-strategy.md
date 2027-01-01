@@ -49,6 +49,8 @@ Market Data ─┬─ Technical Analysis (RSI, MACD, Bollinger, Volume)
 | `force_regime` | string? | null | Override market regime detection |
 | `memory_path` | string? | null | Path to decision memory JSON file |
 
+> `ai_config` belongs to the `ai` strategy only. The other strategies (`grid`, `interval`, `momentum`, `mean_reversion`, `multi`) decide on price and never request news, fundamentals or research; `use_llm: true`, `use_perplexica: true` or `decision_mode: "supervisor"` on one of them is a config error at startup.
+
 ## Technical Analysis Inputs
 
 - **RSI** - oversold/overbought thresholds

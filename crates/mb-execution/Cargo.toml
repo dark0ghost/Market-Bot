@@ -8,16 +8,25 @@ license.workspace = true
 publish = false
 
 [dependencies]
+mb-config = { workspace = true }
 mb-core = { workspace = true }
 mb-decision = { workspace = true }
 mb-broker = { workspace = true }
 t-invest-sdk = "0.18.0"
+async-trait = "0.1"
+serde = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }
 chrono = { version = "0.4.38", features = ["serde"] }
 tokio = { workspace = true }
 log = "0.4.22"
+tracing = { workspace = true }
 
 [lib]
 name = "mb_execution"
 path = "src/lib.rs"
+
+# `algorithms` tests pause the tokio clock; the feature is enabled by sibling
+# crates only in a whole-workspace build, which hid this.
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

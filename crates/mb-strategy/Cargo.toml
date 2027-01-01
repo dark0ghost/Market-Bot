@@ -11,10 +11,7 @@ publish = false
 mb-core = { workspace = true }
 mb-config = { workspace = true }
 mb-analysis = { workspace = true }
-mb-broker = { workspace = true }
 mb-decision = { workspace = true }
-mb-execution = { workspace = true }
-t-invest-sdk = "0.18.0"
 serde = { workspace = true }
 anyhow = { workspace = true }
 async-trait = "0.1"
@@ -26,3 +23,6 @@ llm-pipeline = { workspace = true }
 [lib]
 name = "mb_strategy"
 path = "src/lib.rs"
+
+[dev-dependencies]
+mb-broker = { workspace = true }

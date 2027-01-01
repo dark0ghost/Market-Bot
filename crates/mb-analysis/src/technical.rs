@@ -1,5 +1,6 @@
 use anyhow::Result;
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use t_invest_sdk::api::Quotation;
 
 use crate::indicators;
@@ -13,7 +14,7 @@ fn extract_price(quotation: &Option<Quotation>) -> Result<f64> {
 }
 
 /// Technical analysis result
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TechnicalAnalysis {
     pub ticker: String,
     pub timestamp: DateTime<Utc>,
@@ -29,7 +30,7 @@ pub struct TechnicalAnalysis {
 }
 
 /// Trend direction
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Trend {
     Bullish,
     Bearish,
@@ -37,7 +38,7 @@ pub enum Trend {
 }
 
 /// MACD values
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MacdValues {
     pub macd_line: f64,
     pub signal_line: f64,
@@ -45,7 +46,7 @@ pub struct MacdValues {
 }
 
 /// Bollinger Bands
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BollingerValues {
     pub upper: f64,
     pub middle: f64,
@@ -54,7 +55,7 @@ pub struct BollingerValues {
 }
 
 /// Volume analysis
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VolumeAnalysis {
     pub current_volume: f64,
     pub avg_volume: f64,
@@ -63,7 +64,7 @@ pub struct VolumeAnalysis {
 }
 
 /// Action recommendation
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Recommendation {
     StrongBuy,
     Buy,

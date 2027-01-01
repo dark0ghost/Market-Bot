@@ -79,7 +79,11 @@ impl NetworkDestination {
     pub fn new(url: &str, level_threshold: Level) -> Self {
         NetworkDestination {
             url: url.to_string(),
-            client: reqwest::Client::new(),
+            // A hung collector must not stall a log call.
+            client: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(5))
+                .build()
+                .unwrap_or_default(),
             level_threshold,
         }
     }
@@ -157,6 +161,27 @@ impl log::Log for LogRouter {
     fn log(&self, record: &log::Record) {
         for dest in &self.destinations {
             dest.write(record.level(), record.target(), &record.args().to_string());
+        }
+        // tracing-log bridge, kept inside the router so `log::set_logger`
+        // stays ours: the structured subscriber sees the same stream the
+        // destinations do (plan 09, stage D).
+        let message = format!("[{}] {}", record.target(), record.args());
+        match record.level() {
+            log::Level::Error => {
+                tracing::event!(target: "log_bridge", tracing::Level::ERROR, message = %message)
+            }
+            log::Level::Warn => {
+                tracing::event!(target: "log_bridge", tracing::Level::WARN, message = %message)
+            }
+            log::Level::Info => {
+                tracing::event!(target: "log_bridge", tracing::Level::INFO, message = %message)
+            }
+            log::Level::Debug => {
+                tracing::event!(target: "log_bridge", tracing::Level::DEBUG, message = %message)
+            }
+            log::Level::Trace => {
+                tracing::event!(target: "log_bridge", tracing::Level::TRACE, message = %message)
+            }
         }
     }
 
