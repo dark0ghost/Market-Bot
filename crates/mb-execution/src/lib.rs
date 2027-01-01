@@ -18,4 +18,4 @@ pub use execution_provider::ExecutionProvider;
 pub use position_manager::{OrderResult, PositionManager, TradingExecutor};
 pub use position_tracker::{ExitReason, PositionTracker};
 pub use risk_gate::{PreTradeCheck, PreTradeInput, evaluate_pre_trade};
-pub use state::JsonStateFile;
+pub use state::{JsonStateFile, StateBackend};

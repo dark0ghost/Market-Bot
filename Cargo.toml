@@ -16,6 +16,7 @@ members = [
     "crates/mb-api",
     "crates/mb-backtest",
     "crates/mb-runtime",
+    "crates/mb-store",
 ]
 
 [workspace.package]
@@ -50,6 +51,7 @@ mb-strategy = { path = "crates/mb-strategy" }
 mb-api = { path = "crates/mb-api" }
 mb-backtest = { path = "crates/mb-backtest" }
 mb-runtime = { path = "crates/mb-runtime" }
+mb-store = { path = "crates/mb-store" }
 
 # ─── docs.rs metadata ────────────────────────────────────────────────
 [workspace.metadata.docs.rs]

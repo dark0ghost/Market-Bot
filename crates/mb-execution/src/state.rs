@@ -13,17 +13,65 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
-/// A JSON document on disk that holds one piece of restart state.
-#[derive(Debug, Clone)]
+/// A place where restart state is kept besides the JSON file (plan 09, stage
+/// C): the `runtime_state` table in Postgres. Synchronous like the file, so
+/// the owners (`PositionTracker`, `GridBot`, the daily-loss anchor) do not
+/// change their timing: a save completes before the next `await`.
+pub trait StateBackend: Send + Sync {
+    fn load(&self, account_id: &str, key: &str) -> Result<Option<serde_json::Value>>;
+    fn save(&self, account_id: &str, key: &str, value: &serde_json::Value) -> Result<()>;
+}
+
+#[derive(Clone)]
+struct RemoteState {
+    backend: Arc<dyn StateBackend>,
+    account_id: String,
+    key: String,
+}
+
+/// A JSON document that holds one piece of restart state. On disk by default;
+/// with a [`StateBackend`] attached the same document lives in `runtime_state`
+/// instead (the file is only read once to migrate stage-A state).
+#[derive(Clone)]
 pub struct JsonStateFile {
     path: PathBuf,
+    remote: Option<RemoteState>,
+}
+
+impl std::fmt::Debug for JsonStateFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JsonStateFile")
+            .field("path", &self.path)
+            .field("remote", &self.remote.is_some())
+            .finish()
+    }
 }
 
 impl JsonStateFile {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self {
+            path: path.into(),
+            remote: None,
+        }
+    }
+
+    /// Store this document in `runtime_state(account_id, key)` instead of the
+    /// file. `path` is kept as the migration source from stage A.
+    pub fn with_backend(
+        mut self,
+        backend: Arc<dyn StateBackend>,
+        account_id: impl Into<String>,
+        key: impl Into<String>,
+    ) -> Self {
+        self.remote = Some(RemoteState {
+            backend,
+            account_id: account_id.into(),
+            key: key.into(),
+        });
+        self
     }
 
     pub fn path(&self) -> &Path {
@@ -35,6 +83,33 @@ impl JsonStateFile {
     /// A document that cannot be read or parsed is an error rather than
     /// `None`: the caller starts without the state, but hears about it.
     pub fn load<T: DeserializeOwned>(&self) -> Result<Option<T>> {
+        if let Some(remote) = &self.remote {
+            if let Some(value) = remote.backend.load(&remote.account_id, &remote.key)? {
+                return serde_json::from_value(value)
+                    .with_context(|| format!("parse state {}/{}", remote.account_id, remote.key))
+                    .map(Some);
+            }
+            // One-time migration from stage-A JSON state: read it, mirror it
+            // into the backend and keep going.
+            let json: serde_json::Value = match fs::read(&self.path) {
+                Ok(bytes) => serde_json::from_slice(&bytes)
+                    .with_context(|| format!("parse state {}", self.path.display()))?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => {
+                    return Err(e).with_context(|| format!("read state {}", self.path.display()));
+                }
+            };
+            remote
+                .backend
+                .save(&remote.account_id, &remote.key, &json)?;
+            return serde_json::from_value(json)
+                .with_context(|| format!("parse state {}/{}", remote.account_id, remote.key))
+                .map(Some);
+        }
+        self.load_file()
+    }
+
+    fn load_file<T: DeserializeOwned>(&self) -> Result<Option<T>> {
         match fs::read(&self.path) {
             Ok(bytes) => {
                 let value = serde_json::from_slice(&bytes)
@@ -50,6 +125,11 @@ impl JsonStateFile {
     /// document, never a mix: the new one goes to a temporary sibling, is
     /// flushed to disk and renamed over the target.
     pub fn save<T: Serialize>(&self, value: &T) -> Result<()> {
+        if let Some(remote) = &self.remote {
+            let json = serde_json::to_value(value)
+                .with_context(|| format!("serialize state {}", self.path.display()))?;
+            return remote.backend.save(&remote.account_id, &remote.key, &json);
+        }
         if let Some(dir) = self.path.parent() {
             fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
         }
@@ -101,7 +181,7 @@ mod tests {
         }
     }
 
-    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     struct Doc {
         day: chrono::NaiveDate,
         equity: f64,
@@ -140,6 +220,72 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(entries, vec![std::ffi::OsString::from("a.json")]);
+    }
+
+    struct MemoryBackend(
+        std::sync::Mutex<std::collections::HashMap<(String, String), serde_json::Value>>,
+    );
+    impl StateBackend for MemoryBackend {
+        fn load(&self, account_id: &str, key: &str) -> Result<Option<serde_json::Value>> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .get(&(account_id.to_string(), key.to_string()))
+                .cloned())
+        }
+        fn save(&self, account_id: &str, key: &str, value: &serde_json::Value) -> Result<()> {
+            self.0
+                .lock()
+                .unwrap()
+                .insert((account_id.to_string(), key.to_string()), value.clone());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn backend_replaces_the_file_and_migrates_existing_json_once() {
+        use std::sync::Arc;
+        let scratch = Scratch::new();
+        let legacy = scratch.file("positions.json");
+        let doc = Doc {
+            day: chrono::NaiveDate::from_ymd_opt(2026, 12, 27).unwrap(),
+            equity: 42.0,
+        };
+        legacy.save(&doc).unwrap();
+        let backend = Arc::new(MemoryBackend(std::sync::Mutex::new(Default::default())));
+        let remote = JsonStateFile::with_backend(
+            JsonStateFile::new(scratch.0.join("positions.json")),
+            backend.clone(),
+            "acc",
+            "positions",
+        );
+        // File migration: the legacy document is read and mirrored.
+        assert_eq!(remote.load::<Doc>().unwrap(), Some(doc.clone()));
+        assert!(
+            backend
+                .0
+                .lock()
+                .unwrap()
+                .contains_key(&("acc".to_string(), "positions".to_string()))
+        );
+        // A new value goes to the backend, and a fresh handle reads it back.
+        let newer = Doc {
+            day: doc.day,
+            equity: 99.0,
+        };
+        remote.save(&newer).unwrap();
+        let fresh = JsonStateFile::new(scratch.0.join("nowhere.json")).with_backend(
+            backend.clone(),
+            "acc",
+            "positions",
+        );
+        assert_eq!(fresh.load::<Doc>().unwrap(), Some(newer));
+        assert_eq!(
+            legacy.load::<Doc>().unwrap(),
+            Some(doc),
+            "legacy file stays untouched"
+        );
     }
 
     #[test]

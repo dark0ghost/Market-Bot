@@ -56,6 +56,12 @@ pub struct TradingConfig {
     /// bounds the parallel LLM/Perplexica load while not serialising feeds.
     #[serde(default = "default_slow_pass_concurrency")]
     pub slow_pass_concurrency: usize,
+
+    /// Postgres storage (plan 09, stage C). Disabled by default: without it the
+    /// bot runs exactly as before, with JSON restart state and in-memory
+    /// calibration/history.
+    #[serde(default)]
+    pub db: Option<DbConfig>,
 }
 
 fn default_broker_timeout_secs() -> u64 {
@@ -72,6 +78,30 @@ fn default_slow_pass_interval_secs() -> u64 {
 
 fn default_slow_pass_concurrency() -> usize {
     2
+}
+
+/// Postgres storage settings (plan 09, stage C). The connection string comes
+/// from the environment variable named by `url_env` (`DATABASE_URL` default),
+/// never from the config file: secrets do not belong in git.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct DbConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_db_url_env")]
+    pub url_env: String,
+}
+
+fn default_db_url_env() -> String {
+    "DATABASE_URL".to_string()
+}
+
+impl Default for DbConfig {
+    fn default() -> Self {
+        DbConfig {
+            enabled: false,
+            url_env: default_db_url_env(),
+        }
+    }
 }
 
 /// Perplexica search settings (defined in `mb-mcp`, re-exported for config files).
@@ -807,6 +837,25 @@ mod tests {
             .map(|ai| ai.min_confidence)
             .expect("ai_config parses");
         assert_eq!(min_confidence, 0.5);
+    }
+
+    #[test]
+    fn db_is_disabled_unless_enabled_and_url_comes_from_env_name() {
+        let cfg = example();
+        assert!(cfg.db.is_none(), "example runs without a database");
+        let cfg: TradingConfig = serde_json::from_str(
+            r#"{
+              "type": "trading_config", "credential": { "token": "t" },
+              "mode": "sandbox", "accounts": [],
+              "db": { "enabled": true }
+            }"#,
+        )
+        .unwrap();
+        let db = cfg.db.unwrap();
+        assert!(db.enabled);
+        assert_eq!(db.url_env, "DATABASE_URL");
+        let db = DbConfig::default();
+        assert!(!db.enabled);
     }
 
     #[test]
