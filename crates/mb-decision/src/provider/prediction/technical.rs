@@ -70,7 +70,10 @@ impl TechnicalPredictor {
 
             let bb_signal = if let Some(ref bb) = tech.bollinger {
                 let p = ctx.current_price;
-                if p <= bb.lower {
+                if p <= bb.lower && p >= bb.upper {
+                    // On both bands at once: the price has not moved.
+                    0.0
+                } else if p <= bb.lower {
                     0.4
                 } else if p >= bb.upper {
                     -0.4
@@ -234,6 +237,22 @@ mod tests {
             .await
             .unwrap();
         assert!(*p.features.get("bb_signal").unwrap() > 0.0);
+    }
+
+    #[tokio::test]
+    async fn price_on_both_bands_gives_no_signal() {
+        let mut t = tech(None, Trend::Sideways);
+        t.bollinger = Some(BollingerValues {
+            upper: 100.0,
+            middle: 100.0,
+            lower: 100.0,
+            bandwidth: 0.0,
+        });
+        let p = TechnicalPredictor::new()
+            .predict(&ctx_with(t))
+            .await
+            .unwrap();
+        assert_eq!(p.features.get("bb_signal"), Some(&0.0));
     }
 
     #[tokio::test]

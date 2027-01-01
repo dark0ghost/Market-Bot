@@ -1,12 +1,8 @@
 use anyhow::Result;
 use chrono::{DateTime, Utc};
-use fin_primitives::signals::{BarInput, Signal as _, indicators::Rsi};
-use rust_decimal::{Decimal, prelude::ToPrimitive};
 use t_invest_sdk::api::Quotation;
-use ta::{
-    Next,
-    indicators::{BollingerBands, MovingAverageConvergenceDivergence},
-};
+
+use crate::indicators;
 
 /// Extract price from Quotation
 fn extract_price(quotation: &Option<Quotation>) -> Result<f64> {
@@ -211,93 +207,24 @@ impl TechnicalAnalyzer {
 
     /// Calculate RSI
     fn calculate_rsi(&self, prices: &[f64]) -> Option<f64> {
-        if prices.len() < self.rsi_period {
-            return None;
-        }
-
-        let mut rsi = Rsi::new("rsi", self.rsi_period).ok()?;
-        let mut result = None;
-
-        for price in prices {
-            let close = Decimal::try_from(*price).ok()?;
-            result = rsi.update(&BarInput::from_close(close)).ok()?.as_decimal();
-        }
-
-        result.and_then(|d| d.to_f64())
+        indicators::rsi(prices, self.rsi_period)
     }
 
     /// Calculate MACD
     fn calculate_macd(&self, prices: &[f64]) -> Option<MacdValues> {
-        if prices.len() < self.macd_slow {
-            return None;
-        }
-
-        let mut macd_indicator = MovingAverageConvergenceDivergence::new(
-            self.macd_fast,
-            self.macd_slow,
-            self.macd_signal,
-        )
-        .ok()?;
-
-        let mut macd_line = 0.0;
-        let mut signal_line = 0.0;
-
-        for price in prices {
-            let macd_value = macd_indicator.next(*price);
-            macd_line = macd_value.macd;
-            signal_line = macd_value.signal;
-        }
-
-        Some(MacdValues {
-            macd_line,
-            signal_line,
-            histogram: macd_line - signal_line,
-        })
+        indicators::macd(prices, self.macd_fast, self.macd_slow, self.macd_signal)?.pop()
     }
 
     /// Calculate Bollinger Bands
     fn calculate_bollinger(&self, prices: &[f64]) -> BollingerValues {
-        let period = if prices.len() >= self.bollinger_period {
-            self.bollinger_period
-        } else {
-            prices.len().max(5)
-        };
-
-        let mut bb = match BollingerBands::new(period, self.bollinger_std_dev) {
-            Ok(bb) => bb,
-            Err(_) => {
-                return BollingerValues {
-                    upper: 0.0,
-                    middle: 0.0,
-                    lower: 0.0,
-                    bandwidth: 0.0,
-                };
-            }
-        };
-
-        let mut upper = 0.0;
-        let mut middle = 0.0;
-        let mut lower = 0.0;
-
-        for price in prices {
-            let bb_value = bb.next(*price);
-            upper = bb_value.upper;
-            middle = bb_value.average;
-            lower = bb_value.lower;
-        }
-
-        let bandwidth = if middle > 0.0 {
-            (upper - lower) / middle
-        } else {
-            0.0
-        };
-
-        BollingerValues {
-            upper,
-            middle,
-            lower,
-            bandwidth,
-        }
+        // Fewer closes than the period: bands over the closes there are.
+        let period = self.bollinger_period.min(prices.len());
+        indicators::bollinger(prices, period, self.bollinger_std_dev).unwrap_or(BollingerValues {
+            upper: 0.0,
+            middle: 0.0,
+            lower: 0.0,
+            bandwidth: 0.0,
+        })
     }
 
     /// Volume analysis
@@ -557,6 +484,23 @@ mod tests {
         let (supports, resistances) = analyzer.find_support_resistance(&[]);
         assert!(supports.is_empty());
         assert!(resistances.is_empty());
+    }
+
+    #[test]
+    fn unmoved_price_is_a_hold() {
+        let candle = t_invest_sdk::api::HistoricCandle {
+            close: Some(Quotation {
+                units: 100,
+                nano: 0,
+            }),
+            volume: 10,
+            ..Default::default()
+        };
+        let analysis = TechnicalAnalyzer::new()
+            .analyze("TEST", &vec![candle; 40])
+            .unwrap();
+        assert_eq!(analysis.rsi, Some(50.0));
+        assert_eq!(analysis.recommendation, Recommendation::Hold);
     }
 
     #[test]
