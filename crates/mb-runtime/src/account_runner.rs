@@ -70,6 +70,9 @@ pub struct AiServices<'a> {
     /// Trading-time source (plan 09, stage D): the daily-loss anchor and the
     /// MOEX gate follow it; tests freeze it on the boundary.
     pub clock: &'a Arc<dyn mb_core::Clock>,
+    /// Health-server telemetry (plan 09, stage D): decision counts, LLM
+    /// latency, last equity; `None` in most tests.
+    pub metrics: Option<&'a Arc<mb_research::metrics::BotMetrics>>,
     /// Calibration outcomes loaded at startup, hydrated into a supervisor when
     /// the account first builds one.
     pub calibration_outcomes: &'a [CalibrationOutcomeRow],
@@ -278,8 +281,11 @@ pub async fn run_ai_account(
             None
         }
     };
-    // Journal the equity curve (plan 09, stage C): the dashboard reads PnL from
-    // here instead of calling the broker on every poll.
+    // The last equity reading backs the health metrics (plan 09, stage D);
+    // the journal (plan 09, stage C) keeps the curve for the dashboard.
+    if let (Some(metrics), Some(value)) = (svc.metrics, portfolio_value) {
+        metrics.record_equity(value);
+    }
     if let (Some(store), Some(value)) = (svc.store.map(|s| s.as_ref()), portfolio_value)
         && let Err(e) = store
             .save_equity(&NewEquitySnapshot {
@@ -656,7 +662,17 @@ pub async fn run_ai_account(
             });
             // Sizing cap is per-instrument config; the ensemble state is not.
             supervisor.set_max_position_pct(instrument.max_position_pct);
-            match supervisor.decide(&ctx).await {
+            let decide_began = std::time::Instant::now();
+            let outcome = supervisor.decide(&ctx).await;
+            if let Some(metrics) = svc.metrics {
+                metrics.record_provider_call(
+                    "llm",
+                    "supervisor_decide",
+                    decide_began.elapsed(),
+                    outcome.is_ok(),
+                );
+            }
+            match outcome {
                 Ok(sd) => supervisor_decision_to_trading(&ctx, sd),
                 Err(e) => {
                     log::warn!("[{}] Supervisor error: {}", instrument.ticker, e);
@@ -664,7 +680,17 @@ pub async fn run_ai_account(
                 }
             }
         } else if llm_config_enabled(account, svc) {
-            match agent.make_decision(ctx.clone()).await {
+            let llm_began = std::time::Instant::now();
+            let outcome = agent.make_decision(ctx.clone()).await;
+            if let Some(metrics) = svc.metrics {
+                metrics.record_provider_call(
+                    "llm",
+                    "decision",
+                    llm_began.elapsed(),
+                    outcome.is_ok(),
+                );
+            }
+            match outcome {
                 Ok(d) => d,
                 Err(e) => {
                     log::warn!("LLM error, fallback to rule: {}", e);
@@ -692,6 +718,10 @@ pub async fn run_ai_account(
         } else {
             "rule"
         };
+        // Decisions by action land in the health metrics (plan 09, stage D).
+        if let Some(metrics) = svc.metrics {
+            metrics.record_decision(&format!("{:?}", decision.action));
+        }
         // Journal every decision with its context snapshot (plan 09, stage C).
         if let Some(store) = svc.store {
             let payload = match serde_json::to_value(mb_decision::dataset::RecordedDecision {
@@ -1343,6 +1373,7 @@ mod tests {
                     store: None,
                     calibration_outcomes: &[],
                     clock: &self.clock,
+                    metrics: None,
                 }
             }
         }
@@ -1660,13 +1691,15 @@ mod tests {
             account: &AccountConfig,
             store: Arc<dyn SignalStore>,
         ) -> Vec<AnalysisSnapshot> {
-            tick_with_db(account, store, None).await
+            tick_with_db(account, store, None, None).await
         }
 
+        #[allow(clippy::too_many_arguments)]
         async fn tick_with_db(
             account: &AccountConfig,
             store: Arc<dyn SignalStore>,
             db: Option<&Arc<dyn mb_store::Store>>,
+            metrics: Option<&Arc<mb_research::metrics::BotMetrics>>,
         ) -> Vec<AnalysisSnapshot> {
             let agent = Arc::new(
                 TradingAgent::new(
@@ -1721,6 +1754,7 @@ mod tests {
                 store: db,
                 calibration_outcomes: &[],
                 clock: &super::system_clock(),
+                metrics,
             };
             let feed = AnalysisFeed::new();
             let mut regimes = std::collections::HashMap::new();
@@ -1749,6 +1783,7 @@ mod tests {
                 graph_researcher: None,
                 signal_store: store,
                 store: None,
+                metrics: None,
             }
         }
 
@@ -1840,7 +1875,8 @@ mod tests {
             let acc = account("momentum");
             let signals: Arc<dyn SignalStore> = Arc::new(MemorySignalStore::new());
             let db: Arc<dyn mb_store::Store> = Arc::new(mb_store::MemoryStore::new());
-            tick_with_db(&acc, signals, Some(&db)).await;
+            let metrics = Arc::new(mb_research::metrics::BotMetrics::new());
+            tick_with_db(&acc, signals, Some(&db), Some(&metrics)).await;
 
             let decisions = db.recent_decisions(10).await.unwrap();
             assert_eq!(decisions.len(), 1, "one decision per instrument per tick");
@@ -1849,6 +1885,12 @@ mod tests {
             assert!(db.recent_orders(10).await.unwrap().is_empty());
             assert_eq!(db.equity_curve(Some("test"), 10).await.unwrap().len(), 1);
             assert_eq!(db.price_samples("SBER", None).await.unwrap().len(), 1);
+
+            // The health metrics saw the same tick (plan 09, stage D); the
+            // tick duration itself is recorded by the trading loop in main.
+            let snap = metrics.snapshot();
+            assert_eq!(snap.decisions["Hold"], 1);
+            assert!(snap.last_equity.is_some(), "equity recorded");
 
             // The journaled payload replays to the same decision on the
             // recorded snapshot (no feeds, no broker).
@@ -1967,6 +2009,7 @@ mod tests {
                 store: None,
                 calibration_outcomes: &[],
                 clock: &super::system_clock(),
+                metrics: None,
             };
             let feed = AnalysisFeed::new();
             let mut regimes = std::collections::HashMap::new();

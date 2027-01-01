@@ -805,6 +805,32 @@ mod tests {
         r
     }
 
+    #[tokio::test]
+    async fn the_health_router_serves_the_bot_metrics_snapshot() {
+        use tower::ServiceExt as _;
+
+        let metrics = Arc::new(mb_research::metrics::BotMetrics::new());
+        metrics.record_tick(std::time::Duration::from_millis(42));
+        metrics.record_decision("Hold");
+
+        let response = crate::health_router(metrics)
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/metrics")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let snap: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(snap["ticks"], 1);
+        assert_eq!(snap["tick_avg_ms"], 42);
+        assert_eq!(snap["decisions"]["Hold"], 1);
+    }
+
     #[test]
     fn stored_orders_are_mapped_to_the_dashboard_shape() {
         let now = chrono::Utc::now();

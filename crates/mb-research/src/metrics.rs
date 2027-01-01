@@ -166,3 +166,226 @@ mod tests {
         assert_eq!(ResearchMetrics::new().snapshot().empty_share(), 0.0);
     }
 }
+
+// ─── Bot metrics (plan 09, stage D) ──────────────────────────────────
+//
+// The counters the health server exposes: tick duration, external-call
+// latency per provider (`broker/place_order`, `llm/decision`, `rss/fetch`,
+// ...), decisions by action and the last equity reading. All appends, one
+// mutex — metrics must never cost the trading path anything measurable.
+
+use chrono::{DateTime, Utc};
+use serde::Serialize;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+
+/// Latency ring size per provider; enough for a stable p95 without growing
+/// without bound.
+const LATENCY_SAMPLES: usize = 256;
+
+#[derive(Debug, Default)]
+struct ProviderLatency {
+    calls: u64,
+    errors: u64,
+    total_ms: u64,
+    max_ms: u64,
+    samples: VecDeque<u64>,
+}
+
+/// Bot telemetry shared by the trading loop, the timed broker and the
+/// health server. `record_*` from the trading path, [`BotMetrics::snapshot`]
+/// from the endpoint.
+#[derive(Debug, Default)]
+pub struct BotMetrics {
+    inner: std::sync::Mutex<BotMetricsData>,
+}
+
+#[derive(Debug, Default)]
+struct BotMetricsData {
+    ticks: u64,
+    tick_total_ms: u64,
+    tick_max_ms: u64,
+    providers: HashMap<String, ProviderLatency>,
+    decisions: BTreeMap<String, u64>,
+    last_equity: Option<(f64, DateTime<Utc>)>,
+}
+
+impl BotMetrics {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// One fast tick of an account finished in `duration`.
+    pub fn record_tick(&self, duration: std::time::Duration) {
+        let ms = duration.as_millis() as u64;
+        let mut data = self.inner.lock().unwrap();
+        data.ticks += 1;
+        data.tick_total_ms += ms;
+        data.tick_max_ms = data.tick_max_ms.max(ms);
+    }
+
+    /// One external call finished: `provider`/`call` like `broker/last_price`
+    /// or `llm/decision`; `ok` says whether it succeeded.
+    pub fn record_provider_call(
+        &self,
+        provider: &str,
+        call: &str,
+        latency: std::time::Duration,
+        ok: bool,
+    ) {
+        let ms = latency.as_millis() as u64;
+        let mut data = self.inner.lock().unwrap();
+        let stats = data
+            .providers
+            .entry(format!("{provider}/{call}"))
+            .or_default();
+        stats.calls += 1;
+        if !ok {
+            stats.errors += 1;
+        }
+        stats.total_ms += ms;
+        stats.max_ms = stats.max_ms.max(ms);
+        stats.samples.push_back(ms);
+        while stats.samples.len() > LATENCY_SAMPLES {
+            stats.samples.pop_front();
+        }
+    }
+
+    /// A decision was made; `action` is `Buy`/`Sell`/`Hold`.
+    pub fn record_decision(&self, action: &str) {
+        *self
+            .inner
+            .lock()
+            .unwrap()
+            .decisions
+            .entry(action.to_string())
+            .or_insert(0) += 1;
+    }
+
+    /// The account equity as read this tick (the PnL curve baseline).
+    pub fn record_equity(&self, total_value: f64) {
+        self.inner.lock().unwrap().last_equity = Some((total_value, Utc::now()));
+    }
+
+    /// The JSON-shaped view the health endpoint serves.
+    pub fn snapshot(&self) -> BotMetricsSnapshot {
+        let data = self.inner.lock().unwrap();
+        let mut providers: Vec<ProviderLatencySnapshot> = data
+            .providers
+            .iter()
+            .map(|(key, stats)| {
+                let mut samples: Vec<u64> = stats.samples.iter().copied().collect();
+                samples.sort_unstable();
+                let pick = |ratio: usize| -> u64 {
+                    if samples.is_empty() {
+                        stats.total_ms / stats.calls.max(1)
+                    } else {
+                        // Nearest-rank: p95 of 3 samples is the max, not the
+                        // middle one.
+                        let rank = (samples.len() * ratio).div_ceil(100);
+                        samples[rank.saturating_sub(1).min(samples.len() - 1)]
+                    }
+                };
+                ProviderLatencySnapshot {
+                    provider: key.clone(),
+                    calls: stats.calls,
+                    errors: stats.errors,
+                    avg_ms: stats.total_ms / stats.calls.max(1),
+                    p50_ms: pick(50),
+                    p95_ms: pick(95),
+                    max_ms: stats.max_ms,
+                }
+            })
+            .collect();
+        providers.sort_by(|a, b| a.provider.cmp(&b.provider));
+        BotMetricsSnapshot {
+            ticks: data.ticks,
+            tick_avg_ms: data.tick_total_ms / data.ticks.max(1),
+            tick_max_ms: data.tick_max_ms,
+            providers,
+            decisions: data.decisions.clone(),
+            last_equity: data.last_equity.map(|(v, _)| v),
+            last_equity_at: data.last_equity.map(|(_, at)| at),
+        }
+    }
+}
+
+/// The JSON shape of `/metrics` on the health server.
+#[derive(Debug, Clone, Serialize)]
+pub struct BotMetricsSnapshot {
+    pub ticks: u64,
+    pub tick_avg_ms: u64,
+    pub tick_max_ms: u64,
+    pub providers: Vec<ProviderLatencySnapshot>,
+    pub decisions: BTreeMap<String, u64>,
+    pub last_equity: Option<f64>,
+    pub last_equity_at: Option<DateTime<Utc>>,
+}
+
+/// Latency of one provider endpoint, with percentiles over the recent ring.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProviderLatencySnapshot {
+    pub provider: String,
+    pub calls: u64,
+    pub errors: u64,
+    pub avg_ms: u64,
+    pub p50_ms: u64,
+    pub p95_ms: u64,
+    pub max_ms: u64,
+}
+
+#[cfg(test)]
+mod bot_metrics_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn counters_percentiles_and_equity_land_in_the_snapshot() {
+        let metrics = BotMetrics::new();
+        metrics.record_tick(Duration::from_millis(10));
+        metrics.record_tick(Duration::from_millis(30));
+        for ms in [5u64, 15, 25] {
+            metrics.record_provider_call("broker", "last_price", Duration::from_millis(ms), true);
+        }
+        metrics.record_provider_call("broker", "place_order", Duration::from_millis(40), false);
+        metrics.record_decision("Hold");
+        metrics.record_decision("Buy");
+        metrics.record_decision("Hold");
+        metrics.record_equity(1000.0);
+
+        let snap = metrics.snapshot();
+        assert_eq!(snap.ticks, 2);
+        assert_eq!(snap.tick_avg_ms, 20);
+        assert_eq!(snap.tick_max_ms, 30);
+
+        let price = snap
+            .providers
+            .iter()
+            .find(|p| p.provider == "broker/last_price")
+            .expect("provider stats");
+        assert_eq!(price.calls, 3);
+        assert_eq!(price.errors, 0);
+        assert_eq!(price.p50_ms, 15);
+        assert_eq!(price.p95_ms, 25);
+        let order = snap
+            .providers
+            .iter()
+            .find(|p| p.provider == "broker/place_order")
+            .expect("order stats");
+        assert_eq!(order.errors, 1);
+
+        assert_eq!(snap.decisions["Hold"], 2);
+        assert_eq!(snap.decisions["Buy"], 1);
+        assert_eq!(snap.last_equity, Some(1000.0));
+        assert!(snap.last_equity_at.is_some());
+    }
+
+    #[test]
+    fn an_empty_snapshot_serves_zeroes_without_panicking() {
+        let snap = BotMetrics::new().snapshot();
+        assert_eq!(snap.ticks, 0);
+        assert_eq!(snap.tick_avg_ms, 0);
+        assert!(snap.providers.is_empty());
+        assert!(snap.decisions.is_empty());
+        assert_eq!(snap.last_equity, None);
+    }
+}

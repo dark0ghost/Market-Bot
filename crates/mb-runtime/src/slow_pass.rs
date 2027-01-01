@@ -41,6 +41,9 @@ pub struct SlowServices {
     pub signal_store: Arc<dyn SignalStore>,
     /// Postgres point-in-time store (plan 09, stage C); `None` without a DB.
     pub store: Option<Arc<dyn Store>>,
+    /// Health-server telemetry (plan 09, stage D): the slow pass records its
+    /// external-call latencies here; `None` in most tests.
+    pub metrics: Option<Arc<mb_research::metrics::BotMetrics>>,
 }
 
 /// Compute and store one snapshot per enabled instrument that reads AI inputs.
@@ -97,12 +100,19 @@ async fn compute_one(
 ) -> Result<()> {
     let ticker = &instrument.ticker;
     let news = if ai.news {
-        get_news_for_instrument(
+        let fetch_began = std::time::Instant::now();
+        let outcome = get_news_for_instrument(
             instrument,
             svc.news_analyzer.as_ref(),
             sentiment_for(account, svc),
         )
-        .await
+        .await;
+        // The fetch bundles RSS plus the sentiment model, so its latency is
+        // the whole external news path (plan 09, stage D).
+        if let Some(metrics) = &svc.metrics {
+            metrics.record_provider_call("rss", "fetch", fetch_began.elapsed(), outcome.is_some());
+        }
+        outcome
     } else {
         None
     };

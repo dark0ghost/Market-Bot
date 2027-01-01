@@ -589,6 +589,9 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    // Health-server telemetry (plan 09, stage D): created before the slow
+    // services and the brokers so everything records from the very first call.
+    let bot_metrics = Arc::new(mb_research::metrics::BotMetrics::new());
     let slow_services = runtime::slow_pass::SlowServices {
         news_analyzer: news_analyzer.clone(),
         news_sentiment: llm_sentiment.clone(),
@@ -598,6 +601,7 @@ async fn main() -> Result<()> {
         graph_researcher: graph_researcher.clone(),
         signal_store: signal_store.clone(),
         store: store.clone(),
+        metrics: Some(bot_metrics.clone()),
     };
 
     // ── 4. Init per-account brokers ───────────────────────────────────
@@ -624,7 +628,10 @@ async fn main() -> Result<()> {
                     ab.sdk.is_some()
                 );
                 let ab = AccountBroker {
-                    broker: Arc::new(TimedBroker::new(ab.broker.clone(), broker_timeout)),
+                    broker: Arc::new(
+                        TimedBroker::new(ab.broker.clone(), broker_timeout)
+                            .with_metrics(bot_metrics.clone()),
+                    ),
                     sdk: ab.sdk,
                 };
                 account_brokers.push((account, ab));
@@ -759,9 +766,11 @@ async fn main() -> Result<()> {
         && let Some(port) = dash.health_port
     {
         let host = dash.host.clone();
+        let metrics = bot_metrics.clone();
         tokio::spawn(supervise("Health server", move || {
             let host = host.clone();
-            async move { api::start_health_server(&host, port).await }
+            let metrics = metrics.clone();
+            async move { api::start_health_server(&host, port, metrics).await }
         }));
     }
 
@@ -803,6 +812,7 @@ async fn main() -> Result<()> {
         store: store.as_ref(),
         calibration_outcomes: &calibration_rows,
         clock: &clock,
+        metrics: Some(&bot_metrics),
     };
     // One shutdown watcher for the whole process, fanned out to the account
     // loop and every GridBot. Handles both Ctrl+C and SIGTERM (`docker stop`,
@@ -1017,6 +1027,7 @@ async fn main() -> Result<()> {
                 if trading_paused.load(std::sync::atomic::Ordering::SeqCst) {
                     continue;
                 }
+                let tick_began = std::time::Instant::now();
                 if let Err(e) = run_ai_account(
                     account,
                     account_broker,
@@ -1029,6 +1040,7 @@ async fn main() -> Result<()> {
                 {
                     log::error!("[{}] Account tick failed: {}", aid, e);
                 }
+                bot_metrics.record_tick(tick_began.elapsed());
             }
             tokio::select! {
                 _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}

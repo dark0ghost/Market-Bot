@@ -193,14 +193,36 @@ async fn ready(
 /// Minimal liveness endpoint for probes when the full dashboard is off
 /// (k8s liveness/readiness, compose healthchecks). Only `/api/health` and
 /// `/health` are served — no state, no auth, no trading surface.
-pub async fn start_health_server(host: &str, port: u16) -> anyhow::Result<()> {
-    let app = Router::new()
-        .route("/api/health", get(health))
-        .route("/health", get(health));
+pub async fn start_health_server(
+    host: &str,
+    port: u16,
+    metrics: Arc<mb_research::metrics::BotMetrics>,
+) -> anyhow::Result<()> {
+    let app = health_router(metrics);
     let listener = tokio::net::TcpListener::bind((host, port)).await?;
     log::info!("Health endpoint listening on {host}:{port}");
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+/// `GET /metrics` — the bot telemetry of plan 09 stage D (tick duration,
+/// provider latencies, decisions, last equity), no auth like `/api/health`:
+/// aggregates only, no tickers and no account ids.
+async fn metrics_snapshot(
+    axum::extract::State(metrics): axum::extract::State<Arc<mb_research::metrics::BotMetrics>>,
+) -> axum::Json<mb_research::metrics::BotMetricsSnapshot> {
+    axum::Json(metrics.snapshot())
+}
+
+/// The no-auth probe surface: liveness plus the bot telemetry of plan 09
+/// stage D. The router is a function so tests can query it without a socket.
+pub fn health_router(metrics: Arc<mb_research::metrics::BotMetrics>) -> Router {
+    Router::new()
+        .route("/api/health", get(health))
+        .route("/health", get(health))
+        .route("/metrics", get(metrics_snapshot))
+        .route("/api/metrics", get(metrics_snapshot))
+        .with_state(metrics)
 }
 
 /// Status to answer instead of the handler, or `None` to let the request through.

@@ -19,27 +19,43 @@ use mb_core::*;
 pub struct TimedBroker {
     inner: Arc<dyn Broker>,
     timeout: Duration,
+    /// Bot telemetry (plan 09, stage D): every bounded call lands here as
+    /// `broker/<what>` with its latency and outcome.
+    metrics: Option<Arc<mb_research::metrics::BotMetrics>>,
 }
 
 impl TimedBroker {
     pub fn new(inner: Arc<dyn Broker>, timeout: Duration) -> Self {
-        Self { inner, timeout }
+        Self {
+            inner,
+            timeout,
+            metrics: None,
+        }
+    }
+
+    /// Record every bounded call into the health-server metrics.
+    pub fn with_metrics(mut self, metrics: Arc<mb_research::metrics::BotMetrics>) -> Self {
+        self.metrics = Some(metrics);
+        self
     }
 
     async fn bounded<T, F>(&self, what: &str, call: F) -> Result<T>
     where
         F: std::future::Future<Output = Result<T>>,
     {
-        tokio::time::timeout(self.timeout, call)
-            .await
-            .map_err(|_| {
-                anyhow!(
-                    "broker {} call `{}` timed out after {:?}",
-                    self.inner.name(),
-                    what,
-                    self.timeout
-                )
-            })?
+        let began = std::time::Instant::now();
+        let outcome = tokio::time::timeout(self.timeout, call).await.map_err(|_| {
+            anyhow!(
+                "broker {} call `{}` timed out after {:?}",
+                self.inner.name(),
+                what,
+                self.timeout
+            )
+        });
+        if let Some(metrics) = &self.metrics {
+            metrics.record_provider_call("broker", what, began.elapsed(), outcome.is_ok());
+        }
+        outcome?
     }
 }
 
@@ -207,5 +223,30 @@ mod tests {
             .expect("fast call is not disturbed by the decorator")
             .expect("mock balance");
         assert!(balance > 0.0);
+    }
+
+    /// Every bounded call is recorded into the health metrics with its
+    /// outcome (plan 09, stage D).
+    #[tokio::test]
+    async fn every_bounded_call_lands_in_the_metrics() {
+        use mb_research::metrics::BotMetrics;
+        let mock = MockBroker::new("test".to_string(), 1_000_000.0);
+        mock.set_price("SBER", 100.0).await;
+        let metrics = Arc::new(BotMetrics::new());
+        let broker: Arc<dyn Broker> = Arc::new(
+            TimedBroker::new(Arc::new(mock), Duration::from_secs(1)).with_metrics(metrics.clone()),
+        );
+        broker.last_price("SBER").await.unwrap();
+        broker.last_price("SBER").await.unwrap();
+
+        let snap = metrics.snapshot();
+        let price = snap
+            .providers
+            .iter()
+            .find(|p| p.provider == "broker/last_price")
+            .expect("calls recorded");
+        assert_eq!(price.calls, 2);
+        assert_eq!(price.errors, 0);
+        assert_eq!(snap.ticks, 0, "ticks are counted by the trading loop");
     }
 }
