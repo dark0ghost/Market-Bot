@@ -65,6 +65,42 @@
   устаревший снапшот игнорируется, зависший LLM не держит тик, `/api/ready`;
   538 тестов (10 ignored — живые интеграции).
 
+#### Postgres: состояние и данные «как было в момент T» (план 09, этап C)
+- Новый workspace-крейт `mb-store` (чистый Rust-драйвер `tokio-postgres`, без
+  C-зависимостей): `Store` trait, `PostgresStore` с миграциями при старте,
+  `MemoryStore` для тестов и `PostgresSyncClient` для синхронного
+  `runtime_state`. Таблицы: `runtime_state`, `news_items`, `sentiment_scores`,
+  `decisions`, `orders`, `fills`, `equity_snapshots`, `calibration_outcomes`,
+  `signal_snapshots`, `price_samples`, `outcome_labels`.
+- Конфиг `[db]`: `enabled` (по умолчанию `false`), `url_env` (по умолчанию
+  `DATABASE_URL`). Без БД или при ошибке подключения бот продолжает работать
+  как раньше (предупреждение в лог). С включённой БД `positions.json`,
+  `day_start.json` и книги сеток переезжают в `runtime_state(account_id, key)`
+  с однократной миграцией существующих JSON-файлов.
+- Медленный проход пишет сырые новости (дедуп по GUID/хешу заголовка, тикеры
+  в `tickers[]`), сентимент с моделью и версией (`finbert-onnx`/`ollama`) и
+  снапшот сигналов; тик журналирует решения с `DecisionSnapshot` (контекст
+  на момент решения), ордера, филлы, эквити и ценовые сэмплы.
+- `PredictionTracker`/`SupervisorAgent` загружают `calibration_outcomes` при
+  старте и записывают новые исходы (подписи: тикер, предсказание, уверенность,
+  результат, PnL).
+- Метки исходов: фоновый лейблер раз в минуту строит форвард-доходности
+  «новость × тикер» на горизонтах `1h`/`1d` по `price_samples`;
+  `trader-bot --export-labels labels.jsonl` отдаёт оба вида меток, а
+  `training/data_collection/agreement.py` печатает согласованность сентимента
+  (LLM/FinBERT) с исходом по горизонтам.
+- Replay решений на записанных снапшотах: `DecisionRecord`/датасет и журнал
+  решений хранят контекст и путь решения (`rule`/`llm`/`supervisor`);
+  `--regression` и `replay_payload` повторяют решение на тех же входах.
+- Дашборд: `/api/orders` при включённой БД отдаёт журнал ордеров вместо
+  live-запросов к брокеру, добавлен `/api/equity` (кривая эквити/PnL).
+- `docker-compose.yml`: сервис `postgres:16-alpine` с healthcheck и томом
+  `postgres_data`, `DATABASE_URL` у `bot`; `.gitignore` — `data/state/`.
+- Тесты: `mb-store` (дедуп новостей, roundtrip журнала, форвард-доходности и
+  лейблер, экспорт меток), `mb-config` (`[db]`), `mb-execution` (backend
+  состояния и миграция JSON), `mb-runtime` (журнал тика, персист новостей,
+  replay снапшота), `mb-api` (история ордеров из стора).
+
 #### `use_llm` по умолчанию — `false`
 - Умолчание `ai_config.use_llm` было `true` в коде и `false` в документации
   (ru/en). Теперь код соответствует документации и правилу тика «LLM only when
