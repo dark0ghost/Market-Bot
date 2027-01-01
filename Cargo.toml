@@ -59,3 +59,11 @@ mb-store = { path = "crates/mb-store" }
 [workspace.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
+
+# ─── disk usage: keep target/ small ──────────────────────────────────
+[profile.dev]
+debug = "line-tables-only"   # backtraces remain readable, without full debug info
+split-debuginfo = "unpacked" # debug files are stored separately, easier to clean
+
+[profile.release]
+strip = "symbols"            # smaller binaries
