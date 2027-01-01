@@ -6,8 +6,15 @@
 //! only transport (`OllamaProvider`, [`LlmProvider`]) and reply slicing
 //! ([`extract_json_block`]) live here.
 
+pub mod chat;
 pub mod json;
+pub mod openai_compatible;
 pub mod provider;
 
+pub use chat::{
+    ChatMessage, ChatProvider, ChatRequest, ChatResponse, ChatRole, LlmError, ResponseFormat,
+    TokenUsage, strip_think_blocks,
+};
 pub use json::extract_json_block;
-pub use provider::{LlmError, LlmMessage, LlmProvider, OllamaProvider};
+pub use openai_compatible::OpenAiCompatibleProvider;
+pub use provider::{LlmMessage, LlmProvider, OllamaProvider};

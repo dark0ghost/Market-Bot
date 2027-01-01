@@ -1,13 +1,18 @@
 //! The chat transport: one request per call, no history kept.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ollama_rs::Ollama;
 use ollama_rs::error::OllamaError;
 use ollama_rs::generation::chat::request::ChatMessageRequest;
 use ollama_rs::generation::chat::{ChatMessage, ChatMessageResponse};
 use ollama_rs::generation::parameters::FormatType;
+use ollama_rs::models::ModelOptions;
 use tokio::time::timeout;
+
+use crate::chat::{
+    ChatProvider, ChatRequest, ChatResponse, LlmError as ChatLlmError, ResponseFormat,
+};
 
 /// Provider-agnostic chat port. Async methods in an inherent trait (edition
 /// 2024 style, mirrors the original `trader-bot` definition).
@@ -105,6 +110,67 @@ impl LlmProvider<LlmMessage, LlmError> for OllamaProvider {
                 self.timeout
             ))),
         }
+    }
+}
+
+/// The stage-E chat contract on top of the native Ollama transport.
+#[async_trait::async_trait]
+impl ChatProvider for OllamaProvider {
+    fn name(&self) -> &str {
+        "ollama"
+    }
+
+    async fn chat(&self, req: ChatRequest) -> Result<ChatResponse, ChatLlmError> {
+        let began = Instant::now();
+        let messages: Vec<ChatMessage> = req
+            .messages
+            .iter()
+            .map(|m| {
+                let role = match m.role {
+                    crate::chat::ChatRole::System => {
+                        ollama_rs::generation::chat::MessageRole::System
+                    }
+                    crate::chat::ChatRole::User => ollama_rs::generation::chat::MessageRole::User,
+                    crate::chat::ChatRole::Assistant => {
+                        ollama_rs::generation::chat::MessageRole::Assistant
+                    }
+                };
+                ChatMessage::new(role, m.content.clone())
+            })
+            .collect();
+        let mut request = ChatMessageRequest::new(self.model.clone(), messages);
+        // Ollama's `format: json` enforces valid JSON but not a schema; the
+        // schema variant degrades to the same flag.
+        if req.response_format != ResponseFormat::Text {
+            request = request.format(FormatType::Json);
+        }
+        let mut options = ModelOptions::default();
+        let mut with_options = false;
+        if let Some(temperature) = req.temperature {
+            options = options.temperature(temperature);
+            with_options = true;
+        }
+        if let Some(max_tokens) = req.max_tokens {
+            options = options.num_predict(max_tokens as i32);
+            with_options = true;
+        }
+        if with_options {
+            request = request.options(options);
+        }
+
+        let response = match timeout(req.timeout, self.ollama.send_chat_messages(request)).await {
+            Ok(result) => result.map_err(|e| ChatLlmError::Network(e.to_string()))?,
+            Err(_) => return Err(ChatLlmError::Timeout),
+        };
+        Ok(ChatResponse {
+            content: response.message.content,
+            reasoning: None,
+            // ollama-rs does not surface token accounting on this call; the
+            // OpenAI-compatible transport does (plan 09, stage E).
+            usage: None,
+            latency: began.elapsed(),
+            model: self.model.clone(),
+        })
     }
 }
 

@@ -8,6 +8,11 @@ license.workspace = true
 publish = false
 
 [dependencies]
+async-trait = "0.1"
+serde = { workspace = true }
+serde_json = { workspace = true }
+reqwest = { workspace = true, features = ["json"] }
+tracing = { workspace = true }
 ollama-rs = { workspace = true }
 anyhow = { workspace = true }
 tokio = { workspace = true, features = ["time", "macros", "rt"] }

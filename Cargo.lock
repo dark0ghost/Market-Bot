@@ -1659,8 +1659,13 @@ name = "llm-pipeline"
 version = "0.3.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "ollama-rs",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
