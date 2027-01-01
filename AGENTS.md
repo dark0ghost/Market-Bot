@@ -49,7 +49,7 @@ Data flow: `Candles + OrderBook -> indicators + FinBERT news sentiment -> Decisi
 ai-trade-bot/
 ├── crates/                      # Workspace libraries (acyclic dependency graph)
 │   ├── mb-core/                 # Domain types, Broker trait, Clock, TradingCalendar, grid types (leaf)
-│   ├── llm-pipeline/            # Ollama transport + reply parsing
+│   ├── llm-pipeline/            # ChatProvider transports (Ollama, OpenAI-compatible, chain) + reply parsing
 │   ├── mb-ml/                   # ONNX FinBERT inference with hot-reload
 │   ├── mb-mcp/                  # MCP transport + Perplexica (analysis-only)
 │   ├── mb-analysis/             # Technical, news/LLM sentiment, fundamentals, regime (HTTP behind traits)

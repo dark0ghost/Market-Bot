@@ -101,6 +101,44 @@
   состояния и миграция JSON), `mb-runtime` (журнал тика, персист новостей,
   replay снапшота), `mb-api` (история ордеров из стора).
 
+#### LLM-шлюз: OpenAI-совместимый транспорт (план 09, этап E)
+- Новый контракт `ChatProvider` в `llm-pipeline`: `ChatRequest`
+  (сообщения, `response_format` Text/JsonObject/JsonSchema, temperature,
+  max_tokens, обязательный таймаут в запросе), `ChatResponse` (контент,
+  отделённый `reasoning_content`, токены, латентность, фактическая модель),
+  `LlmError` (Timeout / RateLimited с Retry-After / Server / BadResponse /
+  Network). Типы `ollama_rs` больше не выходят из крейта; старые
+  `LlmProvider`/`LlmQuery`/`OllamaQuery` удалены.
+- `OpenAiCompatibleProvider` — один транспорт для llama.cpp, z.ai и
+  OpenRouter: Bearer из env, `response_format` по возможностям модели
+  (схема деградирует в json_object), 429 с `Retry-After`, 5xx с
+  backoff + jitter, вырезание `<think>…</think>` до `extract_json_block`.
+- Конфиг `[llm]`: именованные провайдеры и роли (decision / sentiment /
+  research) с порядком fallback; `ChainedProvider` с breaker'ом (три
+  неудачи подряд — cooldown 30 с). `allow_cloud` — явное согласие на
+  облачный эндпоинт (в промпте решения состояние портфеля); без него
+  конфиг не валидируется. Ключи только через env (`api_key_env`).
+- Выключатель `LLM_DISABLED=1` / `[llm].enabled = false`: транспорт не
+  строится, AI-аккаунты уходят в rule-based, research выключен, при
+  старте WARN перечисляет затронутые аккаунты. Легаси `llm_config`
+  продолжает работать как провайдер `ollama` для всех ролей; `[llm]`
+  при наличии имеет приоритет.
+- Токен-гейт research берёт `usage` из ответа провайдера вместо оценки
+  «4 символа = токен», когда транспорт его отдаёт.
+- `--llm <provider>` для `--regression`: оценка провайдера на одном
+  датасете — совпадение действий, доля брака JSON, p50/p95 латентности,
+  токены и стоимость на решение (`LLM_COST_PER_1M_TOKENS`); замеры
+  снимает `MeteredChatProvider`.
+- Python-разметка (`collect.py`) переведена на тот же OpenAI-интерфейс:
+  `LLM_BASE_URL`/`LLM_API_KEY`/`LLM_MODEL` через env; Ollama `/v1`
+  работает без изменений.
+- compose: сервис `llamacpp` (`llama-server --hf-repo … --alias
+  fin-expert`, одна GPU, ограниченный KV-кэш, репозиторий GGUF — через
+  `LLAMACPP_HF_REPO` в .env).
+- Тесты на самописном HTTP-стабе: успех (формы ответов GLM и OpenRouter),
+  429, устойчивый 5xx, таймаут, обрезанный ответ, деградация схемы;
+  цепочка: fallback, breaker, пустая цепочка; замерщик.
+
 #### Слои крейтов и наблюдаемость (план 09, этап D)
 - `mb-config` — лист: `PerplexicaConfig`/`ModelConfig` (из `mb-mcp`) и
   `ResearchGraphConfig` (из `mb-research`) переехали в него; старые модули
