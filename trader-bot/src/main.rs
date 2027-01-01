@@ -349,10 +349,9 @@ async fn main() -> Result<()> {
         env::var("TRACING_FILE").unwrap_or_else(|_| "data/tracing.jsonl".to_string());
     if let Some(dir) = std::path::Path::new(&tracing_path).parent()
         && !dir.as_os_str().is_empty()
+        && let Err(e) = std::fs::create_dir_all(dir)
     {
-        if let Err(e) = std::fs::create_dir_all(dir) {
-            log::warn!("Tracing directory {} unavailable ({e})", dir.display());
-        }
+        log::warn!("Tracing directory {} unavailable ({e})", dir.display());
     }
     let filter = tracing_subscriber::EnvFilter::try_from_env("TRACING_FILTER")
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
