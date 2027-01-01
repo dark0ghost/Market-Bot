@@ -30,8 +30,34 @@ struct FetchResult {
 ///
 /// Any network/provider failure degrades gracefully to `Ok(None)` so the
 /// decision pipeline is never blocked by missing fundamental data.
-pub struct FundamentalDataService {
+/// Raw MOEX ISS body fetcher (plan 09, stage D): the network call sits
+/// behind this trait; the table extraction and ratio math stay pure.
+#[async_trait::async_trait]
+pub trait MoexFetcher: Send + Sync {
+    async fn get(&self, url: &str) -> Result<String>;
+}
+
+/// The production fetcher: reqwest with a 15 s timeout.
+pub struct HttpMoexFetcher {
     client: Client,
+}
+
+impl HttpMoexFetcher {
+    pub fn new(client: Client) -> Self {
+        HttpMoexFetcher { client }
+    }
+}
+
+#[async_trait::async_trait]
+impl MoexFetcher for HttpMoexFetcher {
+    async fn get(&self, url: &str) -> Result<String> {
+        let body = self.client.get(url).send().await?.error_for_status()?;
+        Ok(body.text().await?)
+    }
+}
+
+pub struct FundamentalDataService {
+    fetcher: std::sync::Arc<dyn MoexFetcher>,
     /// (fetched at, the `securities` table of the statistics endpoint).
     stats_cache: Mutex<Option<(Instant, Value)>>,
 }
@@ -46,8 +72,14 @@ impl FundamentalDataService {
             .user_agent("AI-Trading-Bot/1.0 (fundamental-data)")
             .build()
             .unwrap_or_default();
+        FundamentalDataService::with_fetcher(std::sync::Arc::new(HttpMoexFetcher::new(client)))
+    }
+
+    /// Inject the MOEX HTTP fetcher (plan 09, stage D): the network sits
+    /// behind the trait; the row extraction and ratio math stay pure.
+    pub fn with_fetcher(fetcher: std::sync::Arc<dyn MoexFetcher>) -> Self {
         FundamentalDataService {
-            client,
+            fetcher,
             stats_cache: Mutex::new(None),
         }
     }
@@ -111,8 +143,7 @@ impl FundamentalDataService {
             "{}/statistics/engines/stock/markets/shares/boards/TQBR/securities.json?iss.meta=off&iss.only=securities&lang=ru&limit=2000",
             ISS_BASE
         );
-        let body = self.client.get(&url).send().await.ok()?;
-        let text = body.text().await.ok()?;
+        let text = self.fetcher.get(&url).await.ok()?;
         let json: Value = serde_json::from_str(&text).ok()?;
         let table = json.get("securities")?.clone();
         *self.stats_cache.lock().await = Some((Instant::now(), table.clone()));
@@ -156,8 +187,7 @@ impl FundamentalDataService {
             "{}/engines/stock/markets/shares/boards/TQBR/securities/{}.json?iss.meta=off&iss.only=securities,marketdata&lang=ru",
             ISS_BASE, ticker
         );
-        let body = self.client.get(&url).send().await.ok()?;
-        let text = body.text().await.ok()?;
+        let text = self.fetcher.get(&url).await.ok()?;
         let json: Value = serde_json::from_str(&text).ok()?;
 
         let sec_table = json.get("securities")?;
@@ -252,6 +282,33 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// The injected MOEX fetcher serves a canned statistics table: the whole
+    /// extraction runs without a socket (plan 09, stage D).
+    #[tokio::test]
+    async fn the_injected_moex_fetcher_feeds_the_extraction_without_a_socket() {
+        struct Canned;
+        #[async_trait::async_trait]
+        impl MoexFetcher for Canned {
+            async fn get(&self, _url: &str) -> Result<String> {
+                Ok(json!({
+                    "securities": {
+                        "columns": ["SECID", "PE", "P/B", "YIELD", "MARKETCAP"],
+                        "data": [["SBER", 3.2, 0.8, 11.5, 6.4e10]]
+                    }
+                })
+                .to_string())
+            }
+        }
+
+        let svc = FundamentalDataService::with_fetcher(std::sync::Arc::new(Canned));
+        let analysis = svc
+            .get_fundamental_data("SBER", "Сбербанк")
+            .await
+            .unwrap()
+            .expect("the canned table yields an analysis");
+        assert_eq!(analysis.ticker, "SBER");
+    }
+
     #[test]
     fn test_find_row_locates_secid() {
         let table = json!({
@@ -317,10 +374,12 @@ mod tests {
             .checked_sub(STATS_TTL + Duration::from_secs(1))
             .expect("system uptime");
         let svc = FundamentalDataService {
-            client: reqwest::Client::builder()
-                .timeout(Duration::from_millis(50))
-                .build()
-                .unwrap(),
+            fetcher: std::sync::Arc::new(HttpMoexFetcher::new(
+                reqwest::Client::builder()
+                    .timeout(Duration::from_millis(50))
+                    .build()
+                    .unwrap(),
+            )),
             stats_cache: Mutex::new(Some((stale, json!({"columns": ["SECID"]})))),
         };
         let _ = svc.statistics_table().await;

@@ -180,8 +180,35 @@ fn resolve_feeds(sources: &[String]) -> Vec<RssFeed> {
 
 /// News analysis service. Pulls headlines from RSS feeds and filters them
 /// by the instrument's ticker/company name.
-pub struct NewsAnalyzer {
+/// Raw RSS body fetcher (plan 09, stage D): the network call sits behind
+/// this trait; parsing (`parse_rss`) and the sentiment computation stay pure
+/// functions over the body.
+#[async_trait::async_trait]
+pub trait RssFetcher: Send + Sync {
+    async fn fetch(&self, url: &str) -> Result<String>;
+}
+
+/// The production fetcher: reqwest with a 10 s timeout.
+pub struct HttpRssFetcher {
     client: Client,
+}
+
+impl HttpRssFetcher {
+    pub fn new(client: Client) -> Self {
+        HttpRssFetcher { client }
+    }
+}
+
+#[async_trait::async_trait]
+impl RssFetcher for HttpRssFetcher {
+    async fn fetch(&self, url: &str) -> Result<String> {
+        let body = self.client.get(url).send().await?.error_for_status()?;
+        Ok(body.text().await?)
+    }
+}
+
+pub struct NewsAnalyzer {
+    fetcher: std::sync::Arc<dyn RssFetcher>,
     feeds: Vec<RssFeed>,
     /// feed name → (fetched at, parsed articles). Failures are not cached: a
     /// feed that was down is retried on the next tick.
@@ -197,7 +224,18 @@ impl NewsAnalyzer {
             .unwrap_or_default();
 
         NewsAnalyzer {
-            client,
+            fetcher: std::sync::Arc::new(HttpRssFetcher::new(client)),
+            feeds: resolve_feeds(&sources),
+            feed_cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Inject the raw-body fetcher (plan 09, stage D): the network sits
+    /// behind the trait, so tests serve canned RSS and the parse/sentiment
+    /// path runs without a socket.
+    pub fn with_fetcher(fetcher: std::sync::Arc<dyn RssFetcher>, sources: Vec<String>) -> Self {
+        NewsAnalyzer {
+            fetcher,
             feeds: resolve_feeds(&sources),
             feed_cache: Mutex::new(HashMap::new()),
         }
@@ -269,15 +307,9 @@ impl NewsAnalyzer {
         fetched
     }
 
-    /// The actual network fetch of one feed.
+    /// The actual network fetch of one feed, through the injected fetcher.
     async fn try_fetch(&self, feed: &RssFeed) -> Result<Vec<NewsArticle>> {
-        let body = self
-            .client
-            .get(&feed.url)
-            .send()
-            .await?
-            .error_for_status()?;
-        let text = body.text().await?;
+        let text = self.fetcher.fetch(&feed.url).await?;
         Ok(parse_rss(&text, &feed.name))
     }
 
@@ -478,6 +510,39 @@ mod tests {
         assert_eq!(format!("{}", Sentiment::Positive), "Positive");
         assert_eq!(format!("{}", Sentiment::Negative), "Negative");
         assert_eq!(format!("{}", Sentiment::Neutral), "Neutral");
+    }
+
+    /// The injected fetcher serves canned RSS: the analyze path runs end to
+    /// end without a socket (plan 09, stage D).
+    #[tokio::test]
+    async fn the_injected_fetcher_feeds_the_analysis_without_a_socket() {
+        struct Canned(&'static str);
+        #[async_trait::async_trait]
+        impl RssFetcher for Canned {
+            async fn fetch(&self, _url: &str) -> Result<String> {
+                Ok(self.0.to_string())
+            }
+        }
+
+        let xml = r#"<?xml version="1.0"?>
+<rss version="2.0"><channel>
+  <item>
+    <title>Сбербанк reports record profit</title>
+    <link>https://example.com/1</link>
+    <description>Strong quarterly results beat guidance.</description>
+  </item>
+</channel></rss>"#;
+        // A source name whose feed URL the stub answers (the URL is ignored).
+        let analyzer = NewsAnalyzer::with_fetcher(
+            std::sync::Arc::new(Canned(xml)),
+            vec!["interfax".to_string()],
+        );
+        let news = analyzer.analyze("SBER", "Сбербанк").await.unwrap();
+        assert_eq!(
+            news.articles_count, 1,
+            "the canned item reached the pipeline"
+        );
+        assert!(news.articles[0].title.contains("Сбербанк"));
     }
 
     #[test]

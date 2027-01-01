@@ -387,7 +387,12 @@ impl GridExecutor {
 
         let outcome = self
             .position_manager
-            .place_limit_order(&self.figi, action.clone(), self.order_size as i32, level.price)
+            .place_limit_order(
+                &self.figi,
+                action.clone(),
+                self.order_size as i32,
+                level.price,
+            )
             .await;
         // The grid's decision trace (plan 09, stage D): every placed level
         // carries the ticker and the level that decided it.
