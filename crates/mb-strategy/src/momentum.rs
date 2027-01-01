@@ -1,8 +1,7 @@
 use anyhow::Result;
 use async_trait::async_trait;
-use ta::Next;
-use ta::indicators::RelativeStrengthIndex;
 
+use mb_analysis::indicators;
 use mb_core::*;
 
 /// Bars of history requested per analysis (slow MA + MACD warm-up + slack).
@@ -78,36 +77,6 @@ impl MomentumStrategy {
         }
     }
 
-    /// MACD histogram for each of the last `bars` closes (oldest first).
-    fn macd_histograms(
-        closes: &[f64],
-        fast: usize,
-        slow: usize,
-        signal: usize,
-    ) -> Option<Vec<f64>> {
-        use ta::indicators::ExponentialMovingAverage;
-        if closes.len() < slow + signal {
-            return None;
-        }
-        let mut ema_fast = ExponentialMovingAverage::new(fast).ok()?;
-        let mut ema_slow = ExponentialMovingAverage::new(slow).ok()?;
-        let mut macd_lines = Vec::with_capacity(closes.len());
-        for &price in closes {
-            // `next` returns the EMA value after feeding the point; `ta` EMAs
-            // have no separate accessor.
-            let fast_v = ema_fast.next(price);
-            let slow_v = ema_slow.next(price);
-            macd_lines.push(fast_v - slow_v);
-        }
-        let mut ema_signal = ExponentialMovingAverage::new(signal).ok()?;
-        let mut histograms = Vec::with_capacity(macd_lines.len());
-        for &line in &macd_lines {
-            let sig = ema_signal.next(line);
-            histograms.push(line - sig);
-        }
-        Some(histograms)
-    }
-
     /// True when the histogram agreed with `direction` for the last `bars`
     /// bars. `bars == 0` means "no confirmation required".
     fn macd_confirms(&self, histograms: &[f64], direction_up: bool) -> bool {
@@ -120,9 +89,10 @@ impl MomentumStrategy {
                 .unwrap_or(false);
         }
         let tail = histograms.len().saturating_sub(bars);
-        histograms[tail..]
-            .iter()
-            .all(|h| (*h > 0.0) == direction_up)
+        histograms.len() >= bars
+            && histograms[tail..]
+                .iter()
+                .all(|h| (*h > 0.0) == direction_up)
     }
 }
 
@@ -196,25 +166,14 @@ impl Strategy for MomentumStrategy {
         let closes: Vec<f64> = candles.iter().map(|c| c.close).collect();
         let price = closes[closes.len() - 1];
         let cross = Self::ma_cross(&closes, self.cfg.fast_ma_period, self.cfg.slow_ma_period);
-        let rsi = if closes.is_empty() {
-            None
-        } else {
-            RelativeStrengthIndex::new(self.cfg.rsi_period)
-                .ok()
-                .map(|mut ind| {
-                    let mut last = 0.0;
-                    for &c in &closes {
-                        last = ind.next(c);
-                    }
-                    last
-                })
-        };
-        let histograms = Self::macd_histograms(
+        let rsi = indicators::rsi(&closes, self.cfg.rsi_period);
+        let histograms: Option<Vec<f64>> = indicators::macd(
             &closes,
             self.cfg.macd_fast,
             self.cfg.macd_slow,
             self.cfg.macd_signal,
-        );
+        )
+        .map(|macd| macd.iter().map(|value| value.histogram).collect());
 
         let mut metadata = std::collections::HashMap::new();
         metadata.insert("interval".to_string(), interval.as_str().to_string());
@@ -358,14 +317,6 @@ mod tests {
     }
 
     #[test]
-    fn test_macd_histograms_are_sign_consistent() {
-        let rising: Vec<f64> = (0..40).map(|i| 100.0 + i as f64).collect();
-        let h = MomentumStrategy::macd_histograms(&rising, 12, 26, 9).unwrap();
-        let last = *h.last().unwrap();
-        assert!(last > 0.0, "uptrend keeps the histogram positive: {last}");
-    }
-
-    #[test]
     fn test_validate_rejects_inverted_ma_periods() {
         let cfg = MomentumConfig {
             fast_ma_period: 50,
@@ -425,7 +376,7 @@ mod tests {
     async fn test_golden_cross_triggers_buy() {
         use mb_broker::mock::MockBroker;
 
-        // The jump drives the ta-crate RSI past 70, so the overbought gate is
+        // The jump drives the RSI past 70, so the overbought gate is
         // widened here; the gate itself is covered by its own test below.
         let cfg = MomentumConfig {
             rsi_overbought: 100.0, // gate disabled — geometry is under test
@@ -487,6 +438,9 @@ mod tests {
 
         let confirmed = [0.4, 0.3, 0.2, 0.1, 0.05];
         assert!(strategy.macd_confirms(&confirmed, true));
+
+        // Fewer bars than asked for cannot confirm.
+        assert!(!strategy.macd_confirms(&confirmed[1..], true));
 
         // Direction matters: a positive histogram does not confirm a Sell.
         assert!(!strategy.macd_confirms(&confirmed, false));

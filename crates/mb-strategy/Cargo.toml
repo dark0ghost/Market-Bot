@@ -12,7 +12,6 @@ mb-core = { workspace = true }
 mb-config = { workspace = true }
 mb-analysis = { workspace = true }
 mb-decision = { workspace = true }
-ta = "0.5.0"
 serde = { workspace = true }
 anyhow = { workspace = true }
 async-trait = "0.1"

@@ -1,8 +1,7 @@
 use anyhow::Result;
 use async_trait::async_trait;
-use ta::Next;
-use ta::indicators::{BollingerBands, RelativeStrengthIndex};
 
+use mb_analysis::indicators;
 use mb_core::*;
 
 /// Bars of history requested per analysis (Bollinger + lookback warm-up).
@@ -22,14 +21,6 @@ pub struct MeanReversionStrategy {
 }
 
 pub use mb_config::MeanReversionConfig;
-
-/// Latest Bollinger band values.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct BollingerOutput {
-    pub upper: f64,
-    pub middle: f64,
-    pub lower: f64,
-}
 
 /// Z-score of `price` against the last `period` closes: `(price - mean) / std`.
 /// `None` when there is not enough data or the window has no variance.
@@ -90,39 +81,6 @@ impl MeanReversionStrategy {
     fn candle_interval(&self) -> CandleInterval {
         CandleInterval::parse(&self.interval_size).unwrap_or(CandleInterval::Min5)
     }
-
-    /// Latest Bollinger values (upper/average/lower) over the close series.
-    fn bollinger(closes: &[f64], period: usize, std_dev: f64) -> Option<BollingerOutput> {
-        if closes.len() < period {
-            return None;
-        }
-        let mut bb = BollingerBands::new(period, std_dev).ok()?;
-        let mut out = BollingerOutput {
-            upper: 0.0,
-            middle: 0.0,
-            lower: 0.0,
-        };
-        for &price in closes {
-            let v = bb.next(price);
-            out.upper = v.upper;
-            out.middle = v.average;
-            out.lower = v.lower;
-        }
-        Some(out)
-    }
-
-    /// RSI over the last `period` closes using the `ta` crate.
-    fn rsi(closes: &[f64], period: usize) -> Option<f64> {
-        if closes.len() < period + 1 {
-            return None;
-        }
-        let mut ind = RelativeStrengthIndex::new(period).ok()?;
-        let mut last = None;
-        for &price in closes {
-            last = Some(ind.next(price));
-        }
-        last
-    }
 }
 
 #[async_trait]
@@ -162,10 +120,11 @@ impl Strategy for MeanReversionStrategy {
 
         let closes: Vec<f64> = candles.iter().map(|c| c.close).collect();
         let price = closes[closes.len() - 1];
-        let Some(bb) = Self::bollinger(&closes, self.cfg.bb_period, self.cfg.bb_std_dev) else {
+        let Some(bb) = indicators::bollinger(&closes, self.cfg.bb_period, self.cfg.bb_std_dev)
+        else {
             return Ok(Vec::new());
         };
-        let Some(rsi) = Self::rsi(&closes, self.cfg.rsi_period) else {
+        let Some(rsi) = indicators::rsi(&closes, self.cfg.rsi_period) else {
             return Ok(Vec::new());
         };
         let Some(z) = z_score(&closes, self.cfg.lookback_period, price) else {
@@ -187,6 +146,11 @@ impl Strategy for MeanReversionStrategy {
         // Z-score significance filter per spec: without statistical extremity
         // there is no signal, whichever side of the bands the price is on.
         if z.abs() < self.cfg.z_score_threshold {
+            return Ok(Vec::new());
+        }
+
+        // A price that stopped moving is on both bands at once, not at an extreme.
+        if bb.upper <= bb.lower {
             return Ok(Vec::new());
         }
 
@@ -268,28 +232,6 @@ mod tests {
                 ticker: "TEST".to_string(),
             })
             .collect()
-    }
-
-    #[test]
-    fn test_bollinger_bands_are_ordered() {
-        // Flat series → bands collapse onto the mean (zero volatility).
-        let flat = vec![100.0; 30];
-        let bb = MeanReversionStrategy::bollinger(&flat, 20, 2.0).unwrap();
-        assert!((bb.upper - 100.0).abs() < 1e-2);
-        assert!((bb.middle - 100.0).abs() < 1e-2);
-        assert!((bb.lower - 100.0).abs() < 1e-2);
-
-        // Volatile series → bands expand around the mean.
-        let volatile: Vec<f64> = (0..30).map(|i| 100.0 + (i as f64 % 5.0) * 10.0).collect();
-        let bb = MeanReversionStrategy::bollinger(&volatile, 20, 2.0).unwrap();
-        assert!(bb.lower < bb.middle);
-        assert!(bb.middle < bb.upper);
-    }
-
-    #[test]
-    fn test_bollinger_requires_enough_data() {
-        let closes = vec![100.0, 101.0];
-        assert!(MeanReversionStrategy::bollinger(&closes, 20, 2.0).is_none());
     }
 
     #[test]
@@ -466,6 +408,54 @@ mod tests {
             "band pierce without oversold RSI must not buy: {:?}",
             signals
         );
+    }
+
+    #[tokio::test]
+    async fn test_rsi_gate_uses_wilder_smoothing() {
+        use mb_broker::mock::MockBroker;
+
+        // Wilder's RSI(14) is 36.8 here, above the default oversold = 30. With
+        // the faster 2/(n+1) smoothing it would be 28.7 and let the buy through.
+        let mut closes: Vec<f64> = (0..40)
+            .map(|i| 100.0 + if i % 2 == 0 { 3.0 } else { -3.0 })
+            .collect();
+        closes.push(80.0);
+        closes.push(74.0);
+        let broker = MockBroker::new("ACC-1".to_string(), 10_000.0);
+        broker
+            .set_candles("TEST", candles_from_closes(&closes))
+            .await;
+        let signals = MeanReversionStrategy::new("5m".to_string(), 10)
+            .analyze(&broker, "TEST")
+            .await
+            .unwrap();
+        assert!(signals.is_empty(), "RSI is not oversold: {:?}", signals);
+    }
+
+    #[tokio::test]
+    async fn test_stopped_price_yields_no_signal() {
+        use mb_broker::mock::MockBroker;
+
+        // A crash, then 5 equal closes: RSI is oversold and |z| over 50 bars is
+        // large, but the 5-bar bands are the price itself.
+        let mut closes: Vec<f64> = (0..60)
+            .map(|i| 100.0 + if i % 2 == 0 { 0.5 } else { -0.5 })
+            .collect();
+        closes.extend([90.0; 5]);
+        let broker = MockBroker::new("ACC-1".to_string(), 10_000.0);
+        broker
+            .set_candles("TEST", candles_from_closes(&closes))
+            .await;
+        let cfg = MeanReversionConfig {
+            bb_period: 5,
+            lookback_period: 50,
+            ..Default::default()
+        };
+        let signals = MeanReversionStrategy::with_config(cfg, "5m".to_string(), 10)
+            .analyze(&broker, "TEST")
+            .await
+            .unwrap();
+        assert!(signals.is_empty(), "{:?}", signals);
     }
 
     #[tokio::test]

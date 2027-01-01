@@ -1,5 +1,5 @@
-//! Analysis pipeline: technical indicators (`technical`), news fetching and
-//! LLM sentiment (`news`, `news_llm`), company fundamentals
+//! Analysis pipeline: technical analysis (`technical`) and its indicators
+//! (`indicators`), news fetching and LLM sentiment (`news`, `news_llm`), company fundamentals
 //! (`fundamental`, `fundamental_data`, `key_events`), market regime
 //! detection (`regime`) and the FinBERT sentiment service (`finbert`).
 //!
@@ -9,6 +9,7 @@
 pub mod finbert;
 pub mod fundamental;
 pub mod fundamental_data;
+pub mod indicators;
 pub mod key_events;
 pub mod news;
 pub mod news_llm;
