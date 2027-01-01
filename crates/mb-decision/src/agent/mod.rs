@@ -10,6 +10,6 @@ pub use multi_agent::{
     AnalystAgent, RiskAgent, RiskAssessment, SupervisorAgent, SupervisorDecision,
 };
 pub use trading_agent::{
-    Action, CurrentPosition, DecisionContext, LlmQuery, OllamaQuery, TimeHorizon, TradingAgent,
-    TradingDecision,
+    Action, CurrentPosition, DecisionContext, DecisionSnapshot, LlmQuery, OllamaQuery, TimeHorizon,
+    TradingAgent, TradingDecision,
 };

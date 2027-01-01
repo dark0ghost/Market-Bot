@@ -112,11 +112,75 @@ pub struct DecisionContext {
 }
 
 /// Current position
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CurrentPosition {
     pub quantity: i32,
     pub average_price: f64,
     pub current_value: f64,
+}
+
+/// The decision context as it was at decision time (plan 09, stage C).
+///
+/// Stored with every journaled decision and exported in the dataset, so a
+/// recorded decision can be replayed against exactly the inputs it saw — no
+/// look-ahead and no dependence on what the feeds serve later. Candles are
+/// left out on purpose: they are large and no rule/LLM decision reads them.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DecisionSnapshot {
+    pub ticker: String,
+    pub company_name: String,
+    pub current_price: f64,
+    pub news_sentiment: Option<NewsSentiment>,
+    pub technical_analysis: Option<TechnicalAnalysis>,
+    pub fundamental_analysis: Option<FundamentalAnalysis>,
+    pub available_balance: f64,
+    pub current_position: Option<CurrentPosition>,
+    pub risk_config: Option<RiskManagementConfig>,
+    pub max_position_pct: f64,
+    pub market_regime: MarketRegime,
+    pub drawdown_pct: Option<f64>,
+    pub market_research: Option<mb_research::research_report::ResearchReport>,
+}
+
+impl DecisionSnapshot {
+    pub fn from_context(ctx: &DecisionContext) -> Self {
+        DecisionSnapshot {
+            ticker: ctx.ticker.clone(),
+            company_name: ctx.company_name.clone(),
+            current_price: ctx.current_price,
+            news_sentiment: ctx.news_sentiment.clone(),
+            technical_analysis: ctx.technical_analysis.clone(),
+            fundamental_analysis: ctx.fundamental_analysis.clone(),
+            available_balance: ctx.available_balance,
+            current_position: ctx.current_position.clone(),
+            risk_config: ctx.risk_config.clone(),
+            max_position_pct: ctx.max_position_pct,
+            market_regime: ctx.market_regime,
+            drawdown_pct: ctx.drawdown_pct,
+            market_research: ctx.market_research.clone(),
+        }
+    }
+
+    /// Rebuild the decision context from the recorded snapshot. Candles are
+    /// empty: they are not part of the snapshot.
+    pub fn to_context(&self) -> DecisionContext {
+        DecisionContext {
+            ticker: self.ticker.clone(),
+            company_name: self.company_name.clone(),
+            current_price: self.current_price,
+            news_sentiment: self.news_sentiment.clone(),
+            technical_analysis: self.technical_analysis.clone(),
+            fundamental_analysis: self.fundamental_analysis.clone(),
+            available_balance: self.available_balance,
+            current_position: self.current_position.clone(),
+            risk_config: self.risk_config.clone(),
+            max_position_pct: self.max_position_pct,
+            market_regime: self.market_regime,
+            drawdown_pct: self.drawdown_pct,
+            candles: Vec::new(),
+            market_research: self.market_research.clone(),
+        }
+    }
 }
 
 /// LLM-based trading agent
@@ -466,6 +530,54 @@ impl TradingAgent {
         )
         .with_research_text(decision.research_text.clone())
         .with_signal_computed_at(decision.signal_computed_at);
+        self.push_record(record).await;
+    }
+
+    /// Record an accepted decision together with the snapshot it was decided on
+    /// and the path that produced it (`rule` / `llm` / `supervisor`), so the
+    /// decision can be replayed on the recorded inputs (plan 09, stage C).
+    pub async fn record_accepted_with_snapshot(
+        &self,
+        decision: &TradingDecision,
+        provider: &str,
+        snapshot: Option<DecisionSnapshot>,
+        decision_path: Option<&str>,
+    ) {
+        if decision.action == Action::Hold {
+            return;
+        }
+        let record = DecisionRecord::new(
+            &decision.ticker,
+            decision.action.clone(),
+            decision.confidence,
+            decision.current_price,
+            decision.stop_loss,
+            &decision.rationale,
+            provider,
+        )
+        .with_research_text(decision.research_text.clone())
+        .with_signal_computed_at(decision.signal_computed_at);
+        let record = self.attach_replay_context(record, snapshot, decision_path);
+        self.push_record(record).await;
+    }
+
+    fn attach_replay_context(
+        &self,
+        record: DecisionRecord,
+        snapshot: Option<DecisionSnapshot>,
+        decision_path: Option<&str>,
+    ) -> DecisionRecord {
+        let record = match snapshot {
+            Some(snapshot) => record.with_snapshot(snapshot),
+            None => record,
+        };
+        match decision_path {
+            Some(path) => record.with_decision_path(path),
+            None => record,
+        }
+    }
+
+    async fn push_record(&self, record: DecisionRecord) {
         let save_handle = {
             if let Ok(mut memory) = self.memory.write() {
                 memory.push_in_memory(record.clone());

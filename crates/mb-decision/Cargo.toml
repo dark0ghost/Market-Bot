@@ -13,6 +13,7 @@ mb-analysis = { workspace = true }
 mb-ml = { workspace = true }
 mb-mcp = { workspace = true }
 mb-research = { workspace = true }
+mb-store = { workspace = true }
 llm-pipeline = { workspace = true }
 anyhow = { workspace = true }
 async-trait = "0.1"

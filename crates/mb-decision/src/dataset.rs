@@ -14,7 +14,9 @@
 //! they are counted separately because the replay lacks their research body.
 
 use crate::agent::memory::DecisionRecord;
-use crate::agent::trading_agent::{Action, DecisionContext, TradingAgent};
+use crate::agent::trading_agent::{
+    Action, DecisionContext, DecisionSnapshot, TradingAgent, TradingDecision,
+};
 use anyhow::{Context, Result};
 use mb_analysis::regime::MarketRegime;
 use mb_research::research_report::ResearchReport;
@@ -44,6 +46,12 @@ pub struct DatasetRecord {
     /// When the signal snapshot was computed (unix seconds), when one was used.
     #[serde(default)]
     pub signal_computed_at: Option<u64>,
+    /// The decision context recorded at decision time (plan 09, stage C).
+    #[serde(default)]
+    pub snapshot: Option<DecisionSnapshot>,
+    /// Which path produced the decision (`rule` / `llm` / `supervisor`).
+    #[serde(default)]
+    pub decision_path: Option<String>,
 }
 
 impl DatasetRecord {
@@ -63,6 +71,8 @@ impl DatasetRecord {
             successful: record.successful,
             research_text: record.research_text.clone(),
             signal_computed_at: record.signal_computed_at,
+            snapshot: record.snapshot.clone(),
+            decision_path: record.decision_path.clone(),
         }
     }
 }
@@ -213,7 +223,12 @@ pub async fn replay(
             report.with_research += 1;
         }
         let ctx = replay_context(record, cfg);
-        let replayed = match agent.make_decision(ctx).await {
+        let outcome = if record.decision_path.as_deref() == Some("rule") {
+            agent.make_rule_based_decision(ctx).await
+        } else {
+            agent.make_decision(ctx).await
+        };
+        let replayed = match outcome {
             Ok(decision) => decision.action,
             Err(e) => {
                 log::warn!(
@@ -253,10 +268,16 @@ pub async fn replay(
     report
 }
 
-/// Rebuild the decision context from a dataset row: stored research body,
-/// recorded entry price, no technical/news/fundamental snapshot (historics
-/// did not keep those; the research body is the context under test).
+/// Rebuild the decision context from a dataset row.
+///
+/// A record captured with a snapshot (plan 09, stage C) replays on exactly the
+/// inputs the decision saw — news, technical, balance, research. Older records
+/// fall back to the stored research body and entry price: historics did not
+/// keep the rest.
 fn replay_context(record: &DatasetRecord, cfg: &ReplayConfig) -> DecisionContext {
+    if let Some(snapshot) = &record.snapshot {
+        return snapshot.to_context();
+    }
     DecisionContext {
         ticker: record.ticker.clone(),
         company_name: record.ticker.clone(),
@@ -275,6 +296,32 @@ fn replay_context(record: &DatasetRecord, cfg: &ReplayConfig) -> DecisionContext
             .research_text
             .as_ref()
             .map(|text| ResearchReport::from_legacy_text(&record.ticker, text, &[])),
+    }
+}
+
+/// A journaled decision payload as written by the runtime (`decisions.payload`):
+/// the decision, the context snapshot and the decision path.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecordedDecision {
+    pub decision: TradingDecision,
+    pub snapshot: DecisionSnapshot,
+    #[serde(default)]
+    pub path: Option<String>,
+}
+
+/// Replay a journaled decision from its stored payload. Returns the fresh
+/// decision; the caller compares it with `payload.decision`.
+pub async fn replay_payload(
+    agent: &TradingAgent,
+    payload: &serde_json::Value,
+) -> Result<TradingDecision> {
+    let recorded: RecordedDecision =
+        serde_json::from_value(payload.clone()).context("recorded decision payload")?;
+    let ctx = recorded.snapshot.to_context();
+    if recorded.path.as_deref() == Some("rule") {
+        agent.make_rule_based_decision(ctx).await
+    } else {
+        agent.make_decision(ctx).await
     }
 }
 
@@ -362,5 +409,91 @@ mod tests {
         assert_eq!(report.agreed_win_rate(), 0.5);
         let text = report.to_text();
         assert!(text.contains("mismatch SBER"));
+    }
+    #[tokio::test]
+    async fn a_decision_repeats_on_its_recorded_snapshot() {
+        use crate::agent::DecisionSnapshot;
+        use mb_analysis::{NewsArticle, NewsSentiment, Sentiment};
+        use mb_research::research_report::ResearchReport;
+
+        let ctx = DecisionContext {
+            ticker: "SBER".into(),
+            company_name: "Сбербанк".into(),
+            current_price: 100.0,
+            news_sentiment: Some(NewsSentiment {
+                ticker: "SBER".into(),
+                overall_sentiment: Sentiment::Positive,
+                sentiment_score: 0.8,
+                articles_count: 1,
+                articles: vec![NewsArticle {
+                    title: "Profit up".into(),
+                    content: "".into(),
+                    source: "rss".into(),
+                    url: "https://x/1".into(),
+                    published_at: None,
+                    sentiment: Some(Sentiment::Positive),
+                }],
+                key_events: vec!["profit up".into()],
+            }),
+            technical_analysis: None,
+            fundamental_analysis: None,
+            available_balance: 100_000.0,
+            current_position: None,
+            risk_config: None,
+            max_position_pct: 0.1,
+            market_regime: MarketRegime::Ranging,
+            drawdown_pct: None,
+            candles: Vec::new(),
+            market_research: Some(ResearchReport::from_legacy_text(
+                "SBER",
+                "analysts positive",
+                &[],
+            )),
+        };
+        let agent =
+            TradingAgent::new(Box::new(FixedLlm("{}".into())), "test".into(), None).unwrap();
+        let first = agent.make_rule_based_decision(ctx.clone()).await.unwrap();
+        let snapshot = DecisionSnapshot::from_context(&ctx);
+        // Round-trip through JSON exactly like the journal payload does.
+        let payload = serde_json::json!({
+            "decision": first,
+            "snapshot": snapshot,
+            "path": "rule",
+        });
+        let replayed = replay_payload(&agent, &payload).await.unwrap();
+        assert_eq!(replayed.action, first.action);
+        assert_eq!(replayed.confidence, first.confidence);
+        assert_eq!(replayed.rationale, first.rationale);
+        // And through the dataset record used by --regression.
+        let record = DatasetRecord {
+            timestamp: 1,
+            account: "acc".into(),
+            ticker: first.ticker.clone(),
+            action: first.action.clone(),
+            conviction: first.confidence,
+            entry_price: first.current_price,
+            exit_price: None,
+            pnl: None,
+            pnl_pct: None,
+            r_multiple: None,
+            provider: "strategy".into(),
+            successful: None,
+            research_text: None,
+            signal_computed_at: None,
+            snapshot: Some(snapshot),
+            decision_path: Some("rule".into()),
+        };
+        let report = replay(&agent, &[record], &ReplayConfig::default()).await;
+        assert_eq!(report.replayed, 1);
+        assert!(report.rows[0].agreed);
+    }
+
+    struct FixedLlm(String);
+
+    #[async_trait::async_trait]
+    impl crate::agent::LlmQuery for FixedLlm {
+        async fn query(&self, _prompt: String) -> Result<String> {
+            Ok(self.0.clone())
+        }
     }
 }

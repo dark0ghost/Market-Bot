@@ -1,4 +1,5 @@
 use crate::agent::Action;
+use crate::agent::trading_agent::DecisionSnapshot;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -28,6 +29,14 @@ pub struct DecisionRecord {
     /// (unix seconds); `None` when the decision used no snapshot.
     #[serde(default)]
     pub signal_computed_at: Option<u64>,
+    /// The decision context recorded at decision time, for replay on the exact
+    /// inputs (plan 09, stage C). `None` for records written before it existed.
+    #[serde(default)]
+    pub snapshot: Option<DecisionSnapshot>,
+    /// Which path produced the decision (`rule`, `llm`, `supervisor`), so a
+    /// replay can take the same path.
+    #[serde(default)]
+    pub decision_path: Option<String>,
 }
 
 impl DecisionRecord {
@@ -60,6 +69,8 @@ impl DecisionRecord {
             successful: None,
             research_text: None,
             signal_computed_at: None,
+            snapshot: None,
+            decision_path: None,
         }
     }
 
@@ -72,6 +83,18 @@ impl DecisionRecord {
     /// Attach the freshness timestamp of the signal snapshot used.
     pub fn with_signal_computed_at(mut self, computed_at: Option<u64>) -> Self {
         self.signal_computed_at = computed_at;
+        self
+    }
+
+    /// Attach the recorded decision context (plan 09, stage C).
+    pub fn with_snapshot(mut self, snapshot: DecisionSnapshot) -> Self {
+        self.snapshot = Some(snapshot);
+        self
+    }
+
+    /// Attach the decision path (`rule` / `llm` / `supervisor`).
+    pub fn with_decision_path(mut self, path: &str) -> Self {
+        self.decision_path = Some(path.to_string());
         self
     }
 

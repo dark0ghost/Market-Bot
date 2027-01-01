@@ -11,6 +11,7 @@ use crate::provider::prediction::{Prediction, PredictionContext};
 use anyhow::Result;
 use mb_analysis::regime::MarketRegime;
 use mb_ml::nlp::FinBertInference;
+use mb_store::{CalibrationOutcomeRow, NewCalibrationOutcome};
 use std::sync::Arc;
 
 /// One predictor's vote inside an [`AnalystProposal`] — the per-predictor
@@ -535,16 +536,33 @@ impl SupervisorAgent {
     }
 
     pub fn record_outcome(&mut self, correct: bool, pnl: Option<f64>) {
+        let _ = self.record_outcome_for("", correct, pnl);
+    }
+
+    /// Like [`Self::record_outcome`], tagging every vote with `ticker` and
+    /// returning the `calibration_outcomes` rows to persist (plan 09, stage C).
+    pub fn record_outcome_for(
+        &mut self,
+        ticker: &str,
+        correct: bool,
+        pnl: Option<f64>,
+    ) -> Vec<NewCalibrationOutcome> {
         let votes = match self.analyst.last_votes.lock() {
             Ok(v) => v.clone(),
             Err(e) => e.into_inner().clone(),
         };
         for (provider, confidence, conviction, action) in votes {
-            self.analyst
-                .ensemble
-                .tracker_mut()
-                .record_outcome(&provider, confidence, conviction, action, correct, pnl);
+            self.analyst.ensemble.tracker_mut().record_outcome_for(
+                &provider, ticker, confidence, conviction, action, correct, pnl,
+            );
         }
+        self.analyst.ensemble.tracker_mut().take_pending_outcomes()
+    }
+
+    /// Load persisted calibration history at startup so Platt scaling survives
+    /// restarts (plan 09, stage C).
+    pub fn hydrate_calibration(&mut self, rows: &[CalibrationOutcomeRow]) {
+        self.analyst.ensemble.tracker_mut().load_outcomes(rows);
     }
 
     pub async fn decide(&self, ctx: &DecisionContext) -> Result<SupervisorDecision> {
