@@ -20,6 +20,7 @@ anyhow = { workspace = true }
 chrono = { version = "0.4.38", features = ["serde"] }
 tokio = { workspace = true }
 log = "0.4.22"
+tracing = { workspace = true }
 
 [lib]
 name = "mb_execution"

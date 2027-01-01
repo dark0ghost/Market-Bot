@@ -723,6 +723,8 @@ pub async fn run_ai_account(
             metrics.record_decision(&format!("{:?}", decision.action));
         }
         // Journal every decision with its context snapshot (plan 09, stage C).
+        let decided_at = chrono::Utc::now();
+        let mut decision_id = format!("{}-{}", aid, decided_at.timestamp_micros());
         if let Some(store) = svc.store {
             let payload = match serde_json::to_value(mb_decision::dataset::RecordedDecision {
                 decision: decision.clone(),
@@ -746,13 +748,34 @@ pub async fn run_ai_account(
                     confidence: decision.confidence,
                     provider: provider_label.to_string(),
                     payload,
-                    created_at: chrono::Utc::now(),
+                    created_at: decided_at,
                 })
                 .await
             {
                 log::warn!("[{}] decision not journaled: {e:#}", instrument.ticker);
             }
+            // The journal row is the decision's stable id in the trace.
+            if let Ok(rows) = store.recent_decisions(1).await
+                && let Some(row) = rows.first()
+                && row.ticker == instrument.ticker
+            {
+                decision_id = row.id.to_string();
+            }
         }
+
+        // The structured decision event (plan 09, stage D): every path —
+        // rule, llm, supervisor — carries account_id, ticker and decision_id.
+        tracing::info!(
+            target: "decision",
+            account_id = aid,
+            ticker = %instrument.ticker,
+            decision_id = %decision_id,
+            action = ?decision.action,
+            confidence = decision.confidence,
+            path = decision_path_label,
+            provider = provider_label,
+            "decision made"
+        );
 
         log::info!(
             "[{}] {:?} (conf: {:.2}, size: {:.1}%)",

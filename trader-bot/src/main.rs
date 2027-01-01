@@ -262,6 +262,34 @@ async fn main() -> Result<()> {
         builder.init(threshold.to_level_filter())?;
     }
 
+    // Structured stream (plan 09, stage D): the LogRouter forwards every
+    // log record into `tracing`, and the subscriber writes JSONL. The
+    // `decision` events carry account_id / ticker / decision_id. Path via
+    // `TRACING_FILE`, verbosity via `TRACING_FILTER` (both optional).
+    let tracing_path =
+        env::var("TRACING_FILE").unwrap_or_else(|_| "data/tracing.jsonl".to_string());
+    let filter = tracing_subscriber::EnvFilter::try_from_env("TRACING_FILTER")
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let writer: std::sync::Mutex<std::fs::File> = match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&tracing_path)
+    {
+        Ok(file) => std::sync::Mutex::new(file),
+        Err(e) => {
+            log::warn!("Tracing file {tracing_path} unavailable ({e}); events go to stderr");
+            return Err(anyhow!("tracing file: {e}"));
+        }
+    };
+    tracing_subscriber::fmt()
+        .json()
+        .with_env_filter(filter)
+        .with_writer(writer)
+        .with_current_span(false)
+        .with_span_list(false)
+        .init();
+    log::info!("Tracing: JSONL stream at {tracing_path} (TRACING_FILTER to tune)");
+
     log::info!("╔══════════════════════════════════════════╗");
     log::info!(
         "║     Market Bot v{}                  ║",

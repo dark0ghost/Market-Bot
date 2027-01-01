@@ -51,6 +51,8 @@ pub struct GridExecutor {
     restored: bool,
     /// Trading-time source; tests freeze it on day boundaries.
     clock: std::sync::Arc<dyn mb_core::Clock>,
+    /// Account id for the decision trace (plan 09, stage D).
+    account_id: String,
 }
 
 /// Notional value of one grid order. `order_size` is in lots, so it is scaled
@@ -181,17 +183,23 @@ impl GridExecutor {
         let order_size = grid_strategy.config().order_size;
 
         GridExecutor {
-            position_manager: PositionManager::new(sdk, account_id),
+            position_manager: PositionManager::new(sdk, account_id.clone()),
             grid_strategy,
             grid_state: None,
             figi,
             order_size,
+            account_id,
             level_order_ids: std::collections::HashMap::new(),
             risk: None,
             day_start: None,
             restored: false,
             clock: std::sync::Arc::new(mb_core::SystemClock),
         }
+    }
+
+    /// The account id for the decision trace (plan 09, stage D).
+    fn account_id_value(&self) -> &str {
+        &self.account_id
     }
 
     /// Override the time source (plan 09, stage D): tests freeze the clock to
@@ -377,9 +385,24 @@ impl GridExecutor {
             }
         }
 
-        self.position_manager
-            .place_limit_order(&self.figi, action, self.order_size as i32, level.price)
-            .await
+        let outcome = self
+            .position_manager
+            .place_limit_order(&self.figi, action.clone(), self.order_size as i32, level.price)
+            .await;
+        // The grid's decision trace (plan 09, stage D): every placed level
+        // carries the ticker and the level that decided it.
+        tracing::info!(
+            target: "decision",
+            account_id = %self.account_id_value(),
+            ticker = %self.figi,
+            decision_id = %format!("grid-{}-{}", level.level_index, self.clock.now().timestamp_micros()),
+            action = ?action,
+            level_index = level.level_index,
+            price = level.price,
+            ok = outcome.is_ok(),
+            "grid order placed"
+        );
+        outcome
     }
 
     /// Detect levels whose order filled since the last tick and run the follow-up
