@@ -55,7 +55,8 @@ fn test_sentiment_analysis_integration() {
 #[test]
 fn test_grid_strategy_integration() {
     use mb_config::GridConfig;
-    use mb_strategy::{GridStrategy, OrderSide};
+    use mb_core::OrderSide;
+    use mb_execution::GridStrategy;
 
     let config = GridConfig {
         lower_price: 100.0,
@@ -211,8 +212,8 @@ fn test_fundamental_analyzer_integration() {
 /// Integration test for GridState and RebalanceResult
 #[test]
 fn test_grid_state_rebalance_integration() {
-    use mb_strategy::grid_executor::RebalanceResult;
-    use mb_strategy::{GridLevel, GridState, OrderSide};
+    use mb_core::{GridLevel, GridState, OrderSide};
+    use mb_execution::RebalanceResult;
     let mut state = GridState {
         ticker: "TINK".to_string(),
         figi: "BBG000B9XRY4".to_string(),

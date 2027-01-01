@@ -3,12 +3,13 @@
 //! Grid bot for trading in a sideways trend.
 //! Places buy and sell orders on a price grid.
 
-use crate::{GridBook, GridExecutor, GridStrategy, TradingCalendar};
+use super::{GridBook, GridExecutor, GridStrategy};
+use crate::JsonStateFile;
 use anyhow::{Result, anyhow};
 use log::{error, info, warn};
 use mb_broker::client::MarketDataService;
 use mb_config::{GridConfig, GridRestart, RiskManagementConfig};
-use mb_execution::JsonStateFile;
+use mb_core::TradingCalendar;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use t_invest_sdk::TInvestSdk;
@@ -332,7 +333,7 @@ impl GridBot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mb_execution::JsonStateFile;
+    use crate::JsonStateFile;
     use std::collections::HashMap;
     use std::sync::atomic::AtomicU64;
 
@@ -346,7 +347,7 @@ mod tests {
                 (3, "o-buy".to_string()),
                 (1004, "o-sell".to_string()),
             ]),
-            state: Some(crate::grid::GridState {
+            state: Some(mb_core::GridState {
                 ticker: "SBER".to_string(),
                 figi: FIGI.to_string(),
                 levels: vec![],

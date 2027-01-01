@@ -3,9 +3,9 @@
 use mb_config::{AccountConfig, StrategyType};
 use mb_core::Strategy;
 use mb_decision::agent::TradingAgent;
+use mb_execution::GridStrategy;
 use mb_strategy::{
-    AiStrategy, GridStrategy, IntervalStrategy, MeanReversionStrategy, MomentumStrategy,
-    MultiStrategy,
+    AiStrategy, IntervalStrategy, MeanReversionStrategy, MomentumStrategy, MultiStrategy,
 };
 use std::sync::Arc;
 

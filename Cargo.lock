@@ -1805,8 +1805,6 @@ version = "0.3.0"
 dependencies = [
  "anyhow",
  "mb-core",
- "mb-mcp",
- "mb-research",
  "serde",
  "serde_json",
 ]
@@ -1847,9 +1845,11 @@ name = "mb-execution"
 version = "0.3.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "chrono",
  "log",
  "mb-broker",
+ "mb-config",
  "mb-core",
  "mb-decision",
  "serde",
@@ -1865,6 +1865,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "log",
+ "mb-config",
  "reqwest 0.12.28",
  "rmcp",
  "serde",
@@ -1897,6 +1898,7 @@ dependencies = [
  "llm-pipeline",
  "log",
  "mb-analysis",
+ "mb-config",
  "mb-core",
  "mb-mcp",
  "redis",
@@ -1961,9 +1963,7 @@ dependencies = [
  "mb-config",
  "mb-core",
  "mb-decision",
- "mb-execution",
  "serde",
- "t-invest-sdk",
  "ta",
  "tokio",
 ]

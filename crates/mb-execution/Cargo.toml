@@ -8,10 +8,12 @@ license.workspace = true
 publish = false
 
 [dependencies]
+mb-config = { workspace = true }
 mb-core = { workspace = true }
 mb-decision = { workspace = true }
 mb-broker = { workspace = true }
 t-invest-sdk = "0.18.0"
+async-trait = "0.1"
 serde = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }

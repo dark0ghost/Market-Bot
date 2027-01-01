@@ -8,6 +8,7 @@
 
 pub mod algorithms;
 pub mod execution_provider;
+pub mod grid;
 pub mod position_manager;
 pub mod position_tracker;
 pub mod risk_gate;
@@ -15,6 +16,9 @@ pub mod state;
 
 pub use algorithms::{TwapExecutor, VwapExecutor};
 pub use execution_provider::ExecutionProvider;
+pub use grid::{
+    GridBook, GridBot, GridBotConfig, GridExecutor, GridOrderResult, GridStrategy, RebalanceResult,
+};
 pub use position_manager::{OrderResult, PositionManager, TradingExecutor};
 pub use position_tracker::{ExitReason, PositionTracker};
 pub use risk_gate::{PreTradeCheck, PreTradeInput, evaluate_pre_trade};

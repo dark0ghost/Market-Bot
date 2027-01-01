@@ -1,16 +1,17 @@
-use crate::grid::{GridLevel, GridState, GridStrategy, OrderSide};
+use super::GridStrategy;
+use crate::position_manager::{AccountSnapshot, OrderResult, PositionManager};
+use crate::risk_gate::{self, PreTradeCheck, PreTradeInput};
 use anyhow::Result;
 use log::{error, info, warn};
 use mb_config::{GridRestart, RiskManagementConfig};
+use mb_core::{GridLevel, GridState, OrderSide};
 use mb_core::{OrderAction, OrderStatus};
-use mb_execution::position_manager::{AccountSnapshot, OrderResult, PositionManager};
-use mb_execution::risk_gate::{self, PreTradeCheck, PreTradeInput};
 use serde::{Deserialize, Serialize};
 use t_invest_sdk::TInvestSdk;
 
 /// What one grid keeps between runs (plan 09, stage A): the live broker order
 /// per level, the grid state and the daily-loss anchor. The bot mirrors it to
-/// a [`mb_execution::JsonStateFile`] after every change and hands it back to
+/// a [`crate::JsonStateFile`] after every change and hands it back to
 /// [`GridExecutor::restore`] on a restart.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GridBook {
@@ -600,9 +601,9 @@ pub struct RebalanceResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::JsonStateFile;
     use mb_config::GridConfig;
     use mb_core::OrderStatus;
-    use mb_execution::JsonStateFile;
 
     #[test]
     fn test_rebalance_result_debug() {
