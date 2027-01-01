@@ -589,3 +589,193 @@ mod end_to_end {
         assert_eq!(assessment.max_position_pct, 0.0);
     }
 }
+
+/// End to end through `run_ai_account` + `MockBroker` (plan 09, stage D),
+/// alongside the smaller scenarios above: candles make the momentum strategy
+/// emit a Buy, the tick gates it on the MOEX session (frozen clock), places
+/// the order through the broker, and the tracker carries the opened position
+/// while the next tick holds instead of re-buying.
+mod ai_account_e2e {
+    use async_trait::async_trait;
+    use chrono::TimeZone as _;
+    use llm_pipeline::OllamaProvider;
+    use mb_analysis::{
+        FundamentalDataService, NewsAnalyzer, NewsSentimentAnalyzer, TechnicalAnalyzer,
+        news_llm::BatchSentimentResult,
+    };
+    use mb_broker::mock::MockBroker;
+    use mb_core::{Candle, FixedClock, OrderAction, OrderStatus};
+    use mb_decision::agent::{OllamaQuery, TradingAgent};
+    use mb_execution::PositionTracker;
+    use mb_runtime::account_runner::{AccountRuntime, AiServices, run_ai_account};
+    use mb_runtime::broker_setup::AccountBroker;
+    use mb_runtime::strategy_setup::create_strategy;
+    use std::sync::Arc;
+
+    struct NoSentiment;
+    #[async_trait]
+    impl NewsSentimentAnalyzer for NoSentiment {
+        async fn analyze_news_batch(
+            &self,
+            _ticker: &str,
+            _company_name: &str,
+            _items: &[mb_analysis::NewsItem],
+        ) -> anyhow::Result<BatchSentimentResult> {
+            unreachable!("a momentum account reads no news");
+        }
+    }
+
+    fn golden_cross_candles() -> Vec<Candle> {
+        // The momentum unit-test geometry: a long flat, a dip, then a jump —
+        // a fresh golden cross with a confirming MACD histogram.
+        let mut closes = vec![100.0; 140];
+        closes.extend([93.0, 93.0]);
+        closes.extend(std::iter::repeat_n(100.0, 8));
+        closes.push(116.0);
+        closes
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| Candle {
+                open: c,
+                high: c,
+                low: c,
+                close: c,
+                volume: 1.0,
+                time: chrono::Utc::now() - chrono::Duration::minutes(i as i64),
+                ticker: "SBER".to_string(),
+            })
+            .collect()
+    }
+
+    fn account() -> mb_config::AccountConfig {
+        serde_json::from_str(
+            r#"{
+                "account_id": "e2e",
+                "broker": "mock",
+                "instruments": [{
+                    "figi": "BBG004730N88",
+                    "ticker": "SBER",
+                    "name": "Сбербанк",
+                    "enabled": true,
+                    "max_position_pct": 0.1,
+                    "analysis_config": {
+                        "check_news": false,
+                        "technical_analysis": true,
+                        "fundamental_analysis": false,
+                        "news_sources": [],
+                        "technical_indicators": [],
+                        "fundamental_metrics": []
+                    }
+                }],
+                "strategy": {
+                    "strategy": "momentum",
+                    "parameters": {
+                        "interval_size": "1h",
+                        "days_back_to_consider": 30,
+                        "quantity_limit": 10,
+                        "check_interval": 60,
+                        "momentum_config": { "rsi_overbought": 100.0 }
+                    }
+                }
+            }"#,
+        )
+        .expect("e2e account parses")
+    }
+
+    #[tokio::test]
+    async fn a_momentum_buy_travels_from_candles_to_a_broker_position() {
+        use mb_core::Broker as _;
+
+        let mock = Arc::new(MockBroker::new("e2e".to_string(), 100_000.0));
+        mock.set_candles("SBER", golden_cross_candles()).await;
+        mock.set_price("SBER", 116.0).await;
+        let ab = AccountBroker {
+            broker: mock.clone(),
+            sdk: None,
+        };
+        let agent = Arc::new(
+            TradingAgent::new(
+                Box::new(OllamaQuery::new(OllamaProvider::new(
+                    "test".to_string(),
+                    "http://127.0.0.1".to_string(),
+                    1,
+                ))),
+                "test".to_string(),
+                None,
+            )
+            .unwrap(),
+        );
+        // Monday 2026-02-09 12:00 MSK: the session is open, the order may go out.
+        let clock: Arc<dyn mb_core::Clock> = Arc::new(FixedClock::at(
+            chrono::Utc.with_ymd_and_hms(2026, 2, 9, 9, 0, 0).unwrap(),
+        ));
+        let news = Arc::new(NewsAnalyzer::new(Vec::new()));
+        let sentiment = Arc::new(NoSentiment);
+        let svc = AiServices {
+            technical_analyzer: &TechnicalAnalyzer::new(),
+            news_analyzer: news.as_ref(),
+            news_sentiment: sentiment.as_ref(),
+            fundamental_data: &FundamentalDataService::new(),
+            ollama: &OllamaProvider::new("test".to_string(), "http://127.0.0.1".to_string(), 1),
+            model_name: "test",
+            research: None,
+            graph_researcher: None,
+            finam_data: None,
+            tinvest_data: None,
+            finbert: None,
+            llm_configured: false,
+            finbert_sentiment: None,
+            signal_store: None,
+            signal_max_age: std::time::Duration::from_secs(900),
+            store: None,
+            calibration_outcomes: &[],
+            clock: &clock,
+            metrics: None,
+        };
+        let account = account();
+        let mut rt = AccountRuntime {
+            agent: agent.clone(),
+            tracker: PositionTracker::new(None),
+            strategy: Some(create_strategy(&account, agent)),
+            supervisor: None,
+            day_start: None,
+            day_start_file: None,
+            reconciled: false,
+        };
+        let mut regimes = std::collections::HashMap::new();
+        run_ai_account(&account, &ab, &mut rt, &svc, &mut regimes, None)
+            .await
+            .expect("the e2e tick completes");
+
+        // The market order filled immediately and the tracker carries it.
+        let position = mock.position("SBER").await.expect("position query");
+        assert!(position.is_some(), "the buy reached the broker");
+        let position = position.unwrap();
+        assert!(position.quantity > 0, "a long opened: {position:?}");
+        assert_eq!(rt.tracker.positions().len(), 1, "the position is tracked");
+        // What works on the ticker now is the SL/TP pair; the entry is a
+        // filled history row, not a resting order.
+        let orders = mock.get_orders(Some("SBER")).await.unwrap();
+        let entry = orders
+            .iter()
+            .find(|o| o.status == OrderStatus::Filled)
+            .expect("the entry filled");
+        assert_eq!(entry.action, OrderAction::Buy);
+        let working: Vec<_> = orders
+            .iter()
+            .filter(|o| o.status != OrderStatus::Filled)
+            .collect();
+        assert_eq!(working.len(), 2, "SL and TP guard the position");
+        assert!(
+            working.iter().all(|o| o.action == OrderAction::Sell),
+            "the protective stops sell, never buy"
+        );
+
+        // The next tick holds: the position runs to its stops.
+        run_ai_account(&account, &ab, &mut rt, &svc, &mut regimes, None)
+            .await
+            .expect("the second tick completes");
+        let after = mock.position("SBER").await.unwrap().expect("still held");
+        assert_eq!(after.quantity, position.quantity, "no re-buy on top");
+    }
+}
