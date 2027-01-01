@@ -347,6 +347,13 @@ async fn main() -> Result<()> {
     // `TRACING_FILE`, verbosity via `TRACING_FILTER` (both optional).
     let tracing_path =
         env::var("TRACING_FILE").unwrap_or_else(|_| "data/tracing.jsonl".to_string());
+    if let Some(dir) = std::path::Path::new(&tracing_path).parent()
+        && !dir.as_os_str().is_empty()
+    {
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            log::warn!("Tracing directory {} unavailable ({e})", dir.display());
+        }
+    }
     let filter = tracing_subscriber::EnvFilter::try_from_env("TRACING_FILTER")
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     let writer: std::sync::Mutex<std::fs::File> = match std::fs::OpenOptions::new()
@@ -360,13 +367,19 @@ async fn main() -> Result<()> {
             return Err(anyhow!("tracing file: {e}"));
         }
     };
-    tracing_subscriber::fmt()
+    // No `.init()` here: it would also install `LogTracer`, but the global
+    // `log` slot already belongs to the `LogRouter` (which bridges records
+    // into `tracing` itself, see logging/mod.rs). A bare subscriber avoids
+    // the double `log::set_logger` panic.
+    let subscriber = tracing_subscriber::fmt()
         .json()
         .with_env_filter(filter)
         .with_writer(writer)
         .with_current_span(false)
         .with_span_list(false)
-        .init();
+        .finish();
+    tracing::subscriber::set_global_default(subscriber)
+        .map_err(|e| anyhow!("tracing subscriber: {e}"))?;
     log::info!("Tracing: JSONL stream at {tracing_path} (TRACING_FILTER to tune)");
 
     log::info!("╔══════════════════════════════════════════╗");

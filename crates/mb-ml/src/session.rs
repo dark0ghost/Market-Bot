@@ -4,23 +4,16 @@ use ort::session::Session;
 use ort::session::builder::{GraphOptimizationLevel, SessionBuilder};
 use ort::value::Tensor;
 use std::path::Path;
+#[cfg(feature = "ort-system-dylib")]
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-/// With the `ort-system-dylib` feature, ort dlopens the ONNX Runtime library at
-/// runtime. Without `libonnxruntime-dev` the host only ships a versioned file
-/// (e.g. `libonnxruntime.so.1.21`), which the default dlopen name
-/// `libonnxruntime.so` does not resolve. Point `ORT_DYLIB_PATH` at the first
-/// versioned library found so the bot works out of the box on Debian-family
-/// hosts; an explicit `ORT_DYLIB_PATH` set by the caller always wins.
+/// Locate the highest-versioned system ONNX Runtime shared library
+/// (`libonnxruntime.so.1.*`, as shipped by `libonnxruntime-dev`).
 #[cfg(feature = "ort-system-dylib")]
-fn configure_ort_dylib() {
-    use std::path::PathBuf;
-
-    if std::env::var_os("ORT_DYLIB_PATH").is_some_and(|v| !v.is_empty()) {
-        return;
-    }
+fn find_system_ort_dylib() -> Option<PathBuf> {
     let search_dirs = ["/usr/lib/x86_64-linux-gnu", "/lib/x86_64-linux-gnu"];
-    let candidates: Vec<PathBuf> = search_dirs
+    search_dirs
         .iter()
         .filter_map(|dir| {
             let mut matches: Vec<PathBuf> = std::fs::read_dir(dir)
@@ -36,8 +29,21 @@ fn configure_ort_dylib() {
             matches.sort();
             matches.pop()
         })
-        .collect();
-    if let Some(path) = candidates.into_iter().next() {
+        .next()
+}
+
+/// With the `ort-system-dylib` feature, ort dlopens the ONNX Runtime library at
+/// runtime. Without `libonnxruntime-dev` the host only ships a versioned file
+/// (e.g. `libonnxruntime.so.1.21`), which the default dlopen name
+/// `libonnxruntime.so` does not resolve. Point `ORT_DYLIB_PATH` at the first
+/// versioned library found so the bot works out of the box on Debian-family
+/// hosts; an explicit `ORT_DYLIB_PATH` set by the caller always wins.
+#[cfg(feature = "ort-system-dylib")]
+fn configure_ort_dylib() {
+    if std::env::var_os("ORT_DYLIB_PATH").is_some_and(|v| !v.is_empty()) {
+        return;
+    }
+    if let Some(path) = find_system_ort_dylib() {
         log::info!("Using system ONNX Runtime dylib: {}", path.display());
         // SAFETY: runs once during process startup, before any ORT API call and
         // before inference threads exist; no other thread reads the environment
@@ -172,10 +178,27 @@ mod tests {
     /// Smoke test for the whole ONNX Runtime bootstrap: dylib loading +
     /// version negotiation under `ort-system-dylib`, or the statically linked
     /// binaries under the default `ort-download-binaries`.
+    ///
+    /// Under `ort-system-dylib` the library must be provided by the host; if
+    /// neither `ORT_DYLIB_PATH` nor a system library is present (e.g. a bare
+    /// `ubuntu-latest` CI runner), there is nothing to smoke-test, so the test
+    /// skips instead of failing. CI installs ONNX Runtime to exercise the
+    /// real dlopen path; see `.github/workflows/ci.yml`.
     #[test]
     fn ort_environment_initializes() {
         #[cfg(feature = "ort-system-dylib")]
-        configure_ort_dylib();
+        {
+            if !std::env::var_os("ORT_DYLIB_PATH").is_some_and(|v| !v.is_empty())
+                && find_system_ort_dylib().is_none()
+            {
+                eprintln!(
+                    "skipping ort_environment_initializes: `ort-system-dylib` is enabled, \
+                     but no ONNX Runtime dylib is installed on this host"
+                );
+                return;
+            }
+            configure_ort_dylib();
+        }
         let _env = ort::init().build().expect("ORT environment init");
     }
 }
