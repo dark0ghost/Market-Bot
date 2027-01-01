@@ -17,11 +17,14 @@ use mb_broker::client::{self, MarketDataService};
 use mb_config::{AccountConfig, DecisionMode, StrategyType};
 use mb_core::{Broker, OrderAction, OrderStatus};
 use mb_decision::agent::multi_agent::SupervisorAgent;
-use mb_decision::agent::{self, Action, DecisionContext, ResearchAgent, TradingAgent};
+use mb_decision::agent::{
+    self, Action, DecisionContext, DecisionSnapshot, ResearchAgent, TradingAgent,
+};
 use mb_execution::JsonStateFile;
 use mb_execution::PositionTracker;
 use mb_execution::risk_gate::{self, daily_pnl, msk_today};
 use mb_ml::nlp::FinBertInference;
+use mb_store::{CalibrationOutcomeRow, NewDecision, NewEquitySnapshot, NewFill, NewOrder, Store};
 use mb_strategy::{GridBot, GridBotConfig, TradingCalendar};
 
 use crate::broker_setup::AccountBroker;
@@ -61,6 +64,11 @@ pub struct AiServices<'a> {
     pub signal_store: Option<&'a dyn mb_research::SignalStore>,
     /// Maximum snapshot age the tick will use (plan 09, stage B).
     pub signal_max_age: std::time::Duration,
+    /// Postgres point-in-time store (plan 09, stage C); `None` without a DB.
+    pub store: Option<&'a Arc<dyn Store>>,
+    /// Calibration outcomes loaded at startup, hydrated into a supervisor when
+    /// the account first builds one.
+    pub calibration_outcomes: &'a [CalibrationOutcomeRow],
 }
 
 /// Spawn one GridBot task per enabled instrument. Grid requires the Tinkoff SDK.
@@ -75,6 +83,8 @@ pub async fn run_grid_account(
     paused: Arc<AtomicBool>,
     shutdown: watch::Receiver<bool>,
     state_dir: &Path,
+    state_backend: Option<Arc<dyn mb_execution::StateBackend>>,
+    state_id: &str,
 ) -> Result<Vec<JoinHandle<()>>> {
     let aid = account.account_id.as_deref().unwrap_or("");
     let sdk = match &ab.sdk {
@@ -97,6 +107,12 @@ pub async fn run_grid_account(
     let mut handles = Vec::new();
     for instrument in account.instruments.iter().filter(|i| i.enabled) {
         let sdk = sdk.clone();
+        let grid_file = crate::state::attach_backend(
+            crate::state::grid_file(state_dir, &instrument.figi),
+            state_backend.as_ref(),
+            state_id,
+            &format!("grid-{}", instrument.figi),
+        );
         let bot_config = GridBotConfig {
             account_id: account_id.clone(),
             figi: instrument.figi.clone(),
@@ -106,7 +122,7 @@ pub async fn run_grid_account(
             // The account's risk limits gate every grid order. They used to be
             // left out here, and the grid traded on the structural check alone.
             risk: account.risk_management.clone(),
-            state_file: Some(crate::state::grid_file(state_dir, &instrument.figi)),
+            state_file: Some(grid_file),
         };
         let ticker2 = instrument.ticker.clone();
         let figi2 = instrument.figi.clone();
@@ -255,6 +271,19 @@ pub async fn run_ai_account(
             None
         }
     };
+    // Journal the equity curve (plan 09, stage C): the dashboard reads PnL from
+    // here instead of calling the broker on every poll.
+    if let (Some(store), Some(value)) = (svc.store.map(|s| s.as_ref()), portfolio_value)
+        && let Err(e) = store
+            .save_equity(&NewEquitySnapshot {
+                account_id: aid.to_string(),
+                total_value: value,
+                ts: chrono::Utc::now(),
+            })
+            .await
+    {
+        log::warn!("[{aid}] equity snapshot not journaled: {e:#}");
+    }
     // Drawdown against the daily baseline (spec: drawdown near the limit
     // elevates the risk score). Unknown until the day is anchored.
     let drawdown_pct = match (rt.day_start, portfolio_value) {
@@ -367,9 +396,21 @@ pub async fn run_ai_account(
                     )
                 })
                 .collect();
+            let mut pending_outcomes = Vec::new();
             if let Some(supervisor) = rt.supervisor.as_mut() {
                 for (correct, pnl) in &outcomes {
-                    supervisor.record_outcome(*correct, Some(*pnl));
+                    pending_outcomes.extend(supervisor.record_outcome_for(
+                        &instrument.ticker,
+                        *correct,
+                        Some(*pnl),
+                    ));
+                }
+            }
+            if let Some(store) = svc.store {
+                for row in &pending_outcomes {
+                    if let Err(e) = store.save_calibration_outcome(row).await {
+                        log::warn!("[{aid}] calibration outcome not persisted: {e:#}");
+                    }
                 }
             }
             for pos in &exited {
@@ -381,7 +422,7 @@ pub async fn run_ai_account(
                 );
                 // The tracker dropping the position is not the broker closing it:
                 // without a real close order the shares stay in the account.
-                if let Err(e) = close_position(
+                match close_position(
                     &ab.broker,
                     &instrument.ticker,
                     &pos.action,
@@ -391,12 +432,34 @@ pub async fn run_ai_account(
                 )
                 .await
                 {
-                    log::error!(
+                    Ok(Some(placed)) => {
+                        if let Some(store) = svc.store {
+                            let side = match pos.action {
+                                Action::Buy => "Sell",
+                                Action::Sell => "Buy",
+                                Action::Hold => "Sell",
+                            };
+                            journal_order(
+                                store.as_ref(),
+                                aid,
+                                &instrument.ticker,
+                                side,
+                                "Market",
+                                placed.quantity,
+                                Some(pos.exit_price),
+                                if placed.filled { "Filled" } else { "Working" },
+                                Some(&placed.order_id),
+                            )
+                            .await;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => log::error!(
                         "[{}] {:?} exit could not be sent to the broker: {}",
                         instrument.ticker,
                         pos.reason,
                         e
-                    );
+                    ),
                 }
             }
         }
@@ -406,6 +469,16 @@ pub async fn run_ai_account(
             .last_price(&instrument.ticker)
             .await
             .unwrap_or(0.0);
+        // Price samples back the forward-return outcome labels (plan 09,
+        // stage C): a news item recorded at T gets its 1h/1d return from here.
+        if current_price > 0.0
+            && let Some(store) = svc.store
+            && let Err(e) = store
+                .save_price_sample(&instrument.ticker, current_price, chrono::Utc::now())
+                .await
+        {
+            log::warn!("[{}] price sample not stored: {e:#}", instrument.ticker);
+        }
 
         // Skip analysis if we already hold a position (let it run to SL/TP)
         if tracker.has_position(&instrument.ticker) {
@@ -527,6 +600,18 @@ pub async fn run_ai_account(
             market_research,
         };
 
+        // The decision context as it was at decision time, journaled with the
+        // decision so it can be replayed on exactly these inputs (stage C).
+        let decision_snapshot = DecisionSnapshot::from_context(&ctx);
+        let mut decision_path_label = if strategy.is_some() {
+            "rule"
+        } else if decision_mode == DecisionMode::Supervisor {
+            "supervisor"
+        } else if llm_config_enabled(account, svc) {
+            "llm"
+        } else {
+            "rule"
+        };
         let mut decision = if let Some(strategy) = strategy {
             // Rule-based strategy account: the configured strategy is the decision
             // maker (not merely a dashboard entry). No signals → no trade.
@@ -547,7 +632,7 @@ pub async fn run_ai_account(
             }
         } else if decision_mode == DecisionMode::Supervisor {
             let supervisor = rt.supervisor.get_or_insert_with(|| {
-                SupervisorAgent::new(
+                let mut supervisor = SupervisorAgent::new(
                     svc.ollama.clone(),
                     svc.model_name,
                     // `None` runs the ensemble without the sentiment provider instead
@@ -557,7 +642,10 @@ pub async fn run_ai_account(
                     // Shared decision history: few-shot prompts, win-rate risk
                     // checks and calibration all read the same records.
                     rt.agent.memory.clone(),
-                )
+                );
+                // Calibration survives restarts (plan 09, stage C).
+                supervisor.hydrate_calibration(svc.calibration_outcomes);
+                supervisor
             });
             // Sizing cap is per-instrument config; the ensemble state is not.
             supervisor.set_max_position_pct(instrument.max_position_pct);
@@ -573,6 +661,7 @@ pub async fn run_ai_account(
                 Ok(d) => d,
                 Err(e) => {
                     log::warn!("LLM error, fallback to rule: {}", e);
+                    decision_path_label = "rule";
                     agent
                         .make_rule_based_decision(ctx.clone())
                         .await
@@ -587,6 +676,46 @@ pub async fn run_ai_account(
         // Which snapshot the decision was made on (plan 09, stage B), exported
         // into the decision record for replay/regression.
         decision.signal_computed_at = signal_computed_at;
+        let provider_label: &str = if strategy.is_some() {
+            "strategy"
+        } else if decision_mode == DecisionMode::Supervisor {
+            "supervisor"
+        } else if decision_path_label == "llm" {
+            agent.model_name()
+        } else {
+            "rule"
+        };
+        // Journal every decision with its context snapshot (plan 09, stage C).
+        if let Some(store) = svc.store {
+            let payload = match serde_json::to_value(mb_decision::dataset::RecordedDecision {
+                decision: decision.clone(),
+                snapshot: decision_snapshot.clone(),
+                path: Some(decision_path_label.to_string()),
+            }) {
+                Ok(payload) => payload,
+                Err(e) => {
+                    log::warn!(
+                        "[{}] decision payload not serialized: {e}",
+                        instrument.ticker
+                    );
+                    serde_json::json!({})
+                }
+            };
+            if let Err(e) = store
+                .save_decision(&NewDecision {
+                    account_id: aid.to_string(),
+                    ticker: instrument.ticker.clone(),
+                    action: format!("{:?}", decision.action),
+                    confidence: decision.confidence,
+                    provider: provider_label.to_string(),
+                    payload,
+                    created_at: chrono::Utc::now(),
+                })
+                .await
+            {
+                log::warn!("[{}] decision not journaled: {e:#}", instrument.ticker);
+            }
+        }
 
         log::info!(
             "[{}] {:?} (conf: {:.2}, size: {:.1}%)",
@@ -692,14 +821,28 @@ pub async fn run_ai_account(
                             // Only now is this a trade: the broker accepted the order.
                             // Recording at decision time filled the memory with entries
                             // that never reached the exchange and could never be closed.
-                            let provider = if strategy.is_some() {
-                                "strategy"
-                            } else if decision_mode == DecisionMode::Supervisor {
-                                "supervisor"
-                            } else {
-                                agent.model_name()
-                            };
-                            agent.record_accepted(&decision, provider).await;
+                            agent
+                                .record_accepted_with_snapshot(
+                                    &decision,
+                                    provider_label,
+                                    Some(decision_snapshot.clone()),
+                                    Some(decision_path_label),
+                                )
+                                .await;
+                            if let Some(store) = svc.store {
+                                journal_order(
+                                    store.as_ref(),
+                                    aid,
+                                    &instrument.ticker,
+                                    &format!("{:?}", decision.action),
+                                    &format!("{:?}", decision.order_type),
+                                    placed.quantity,
+                                    Some(exec_price),
+                                    if placed.filled { "Filled" } else { "Working" },
+                                    Some(&placed.order_id),
+                                )
+                                .await;
+                            }
                             if is_close {
                                 log::info!(
                                     "[{}] Close order {} accepted ({}), position flattened",
@@ -758,6 +901,58 @@ pub async fn run_ai_account(
         }
     }
     Ok(())
+}
+
+/// Write one accepted order to the journal and, when it filled immediately,
+/// its fill (plan 09, stage C). Best effort: a journal failure is logged and
+/// never blocks trading.
+#[allow(clippy::too_many_arguments)]
+async fn journal_order(
+    store: &dyn Store,
+    account_id: &str,
+    ticker: &str,
+    side: &str,
+    order_type: &str,
+    qty: i32,
+    price: Option<f64>,
+    status: &str,
+    broker_order_id: Option<&str>,
+) {
+    let now = chrono::Utc::now();
+    let order_id = match store
+        .save_order(&NewOrder {
+            account_id: account_id.to_string(),
+            ticker: ticker.to_string(),
+            side: side.to_string(),
+            order_type: order_type.to_string(),
+            qty,
+            price,
+            status: status.to_string(),
+            client_order_id: None,
+            broker_order_id: broker_order_id.map(str::to_string),
+            created_at: now,
+        })
+        .await
+    {
+        Ok(id) => id,
+        Err(e) => {
+            log::warn!("[{account_id}] order not journaled: {e:#}");
+            return;
+        }
+    };
+    if status == "Filled"
+        && let Some(price) = price
+        && let Err(e) = store
+            .save_fill(&NewFill {
+                order_id,
+                qty,
+                price,
+                ts: now,
+            })
+            .await
+    {
+        log::warn!("[{account_id}] fill not journaled: {e:#}");
+    }
 }
 
 /// Find the broker stops that protect the tracked positions and record their
@@ -1125,6 +1320,8 @@ mod tests {
                     finbert_sentiment: None,
                     signal_store: None,
                     signal_max_age: std::time::Duration::from_secs(900),
+                    store: None,
+                    calibration_outcomes: &[],
                 }
             }
         }
@@ -1442,6 +1639,14 @@ mod tests {
             account: &AccountConfig,
             store: Arc<dyn SignalStore>,
         ) -> Vec<AnalysisSnapshot> {
+            tick_with_db(account, store, None).await
+        }
+
+        async fn tick_with_db(
+            account: &AccountConfig,
+            store: Arc<dyn SignalStore>,
+            db: Option<&Arc<dyn mb_store::Store>>,
+        ) -> Vec<AnalysisSnapshot> {
             let agent = Arc::new(
                 TradingAgent::new(
                     Box::new(OllamaQuery::new(OllamaProvider::new(
@@ -1456,8 +1661,10 @@ mod tests {
             );
             let strategy =
                 rule_strategy_kind(account).map(|_| create_strategy(account, agent.clone()));
+            let mock = Arc::new(MockBroker::new("test".to_string(), 100_000.0));
+            mock.set_price("SBER", 250.0).await;
             let ab = AccountBroker {
-                broker: Arc::new(MockBroker::new("test".to_string(), 100_000.0)),
+                broker: mock,
                 sdk: None,
             };
             let mut rt = AccountRuntime {
@@ -1490,6 +1697,8 @@ mod tests {
                 finbert_sentiment: None,
                 signal_store: Some(store.as_ref()),
                 signal_max_age: Duration::from_secs(900),
+                store: db,
+                calibration_outcomes: &[],
             };
             let feed = AnalysisFeed::new();
             let mut regimes = std::collections::HashMap::new();
@@ -1517,6 +1726,7 @@ mod tests {
                 research: None,
                 graph_researcher: None,
                 signal_store: store,
+                store: None,
             }
         }
 
@@ -1601,6 +1811,41 @@ mod tests {
             let snapshots = tick(&account("ai"), store).await;
             let snapshot = snapshots.last().expect("the tick published its analysis");
             assert!(snapshot.news.is_none(), "{snapshot:?}");
+        }
+
+        #[tokio::test]
+        async fn tick_journals_decision_equity_and_price_and_replays_the_snapshot() {
+            let acc = account("momentum");
+            let signals: Arc<dyn SignalStore> = Arc::new(MemorySignalStore::new());
+            let db: Arc<dyn mb_store::Store> = Arc::new(mb_store::MemoryStore::new());
+            tick_with_db(&acc, signals, Some(&db)).await;
+
+            let decisions = db.recent_decisions(10).await.unwrap();
+            assert_eq!(decisions.len(), 1, "one decision per instrument per tick");
+            assert_eq!(decisions[0].ticker, "SBER");
+            assert_eq!(decisions[0].action, "Hold");
+            assert!(db.recent_orders(10).await.unwrap().is_empty());
+            assert_eq!(db.equity_curve(Some("test"), 10).await.unwrap().len(), 1);
+            assert_eq!(db.price_samples("SBER", None).await.unwrap().len(), 1);
+
+            // The journaled payload replays to the same decision on the
+            // recorded snapshot (no feeds, no broker).
+            let agent = TradingAgent::new(
+                Box::new(OllamaQuery::new(OllamaProvider::new(
+                    "test".to_string(),
+                    "http://127.0.0.1".to_string(),
+                    1,
+                ))),
+                "test".to_string(),
+                None,
+            )
+            .unwrap();
+            let replayed = mb_decision::dataset::replay_payload(&agent, &decisions[0].payload)
+                .await
+                .expect("replay");
+            assert_eq!(format!("{:?}", replayed.action), decisions[0].action);
+            assert!(decisions[0].payload["snapshot"].is_object());
+            assert_eq!(decisions[0].payload["path"], "rule");
         }
 
         #[tokio::test]
@@ -1697,6 +1942,8 @@ mod tests {
                 finbert_sentiment: None,
                 signal_store: Some(store.as_ref()),
                 signal_max_age: Duration::from_secs(900),
+                store: None,
+                calibration_outcomes: &[],
             };
             let feed = AnalysisFeed::new();
             let mut regimes = std::collections::HashMap::new();

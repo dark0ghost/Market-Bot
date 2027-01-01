@@ -87,6 +87,10 @@ impl FinBertSentiment {
 
 #[async_trait]
 impl NewsSentimentAnalyzer for FinBertSentimentService {
+    fn model_info(&self) -> (&str, &str) {
+        ("finbert-onnx", env!("CARGO_PKG_VERSION"))
+    }
+
     async fn analyze_news_batch(
         &self,
         _ticker: &str,

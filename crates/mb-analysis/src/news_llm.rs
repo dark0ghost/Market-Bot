@@ -14,6 +14,12 @@ pub trait NewsSentimentAnalyzer: Send + Sync {
         company_name: &str,
         news_items: &[NewsItem],
     ) -> Result<BatchSentimentResult>;
+
+    /// Model identity stored with every persisted sentiment score (plan 09,
+    /// stage C): which model produced a label must be readable later.
+    fn model_info(&self) -> (&str, &str) {
+        ("unknown", "0")
+    }
 }
 
 /// Service for LLM news analysis
@@ -214,6 +220,10 @@ impl NewsSentimentAnalyzer for NewsLlmService {
     ) -> Result<BatchSentimentResult> {
         self.analyze_news_batch(ticker, company_name, news_items)
             .await
+    }
+
+    fn model_info(&self) -> (&str, &str) {
+        ("ollama", self.llm_provider.model())
     }
 }
 

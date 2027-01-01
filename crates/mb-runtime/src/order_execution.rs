@@ -254,7 +254,7 @@ pub async fn close_position(
     quantity: f64,
     stop_order_ids: &[String],
     reason: &str,
-) -> Result<()> {
+) -> Result<Option<PlacedOrder>> {
     // The sibling stop protects a position that is going away; if it is still
     // live it would trigger later and reverse the account's exposure.
     cancel_stops(broker, stop_order_ids, &format!("[{ticker}] {reason}")).await;
@@ -263,7 +263,7 @@ pub async fn close_position(
         Ok(Some(p)) if p.quantity != 0 => {}
         Ok(_) => {
             log::info!("[{ticker}] {reason}: broker holds nothing, stop already fired");
-            return Ok(());
+            return Ok(None);
         }
         // Fail closed: without a confirmed position we cannot tell a close from
         // an accidental reversal.
@@ -273,11 +273,11 @@ pub async fn close_position(
     let action = match position_action {
         Action::Buy => OrderAction::Sell,
         Action::Sell => OrderAction::Buy,
-        Action::Hold => return Ok(()),
+        Action::Hold => return Ok(None),
     };
     let qty = quantity.abs() as i32;
     if qty <= 0 {
-        return Ok(());
+        return Ok(None);
     }
     let resp = broker
         .place_order(OrderRequest {
@@ -295,7 +295,11 @@ pub async fn close_position(
         resp.order_id,
         resp.status
     );
-    Ok(())
+    Ok(Some(PlacedOrder {
+        order_id: resp.order_id,
+        quantity: qty,
+        filled: is_filled(&resp.status),
+    }))
 }
 
 #[cfg(test)]
@@ -387,9 +391,12 @@ mod tests {
         // Nothing held: the exit came from a stop that already fired. Sending a
         // close order here would open a reverse position.
         let broker: Arc<dyn Broker> = Arc::new(MockBroker::new("test".to_string(), 1_000_000.0));
-        close_position(&broker, "SBER", &Action::Buy, 10.0, &[], "test exit")
-            .await
-            .expect("no-op");
+        assert!(
+            close_position(&broker, "SBER", &Action::Buy, 10.0, &[], "test exit")
+                .await
+                .expect("no-op")
+                .is_none()
+        );
         assert!(broker.get_orders(None).await.unwrap().is_empty());
     }
 
@@ -405,7 +412,7 @@ mod tests {
         let before = broker.position("SBER").await.unwrap();
         assert!(before.is_some(), "entry must leave a broker position");
 
-        close_position(
+        let _ = close_position(
             &broker,
             "SBER",
             &Action::Buy,
@@ -506,7 +513,7 @@ mod tests {
         });
         let broker: Arc<dyn Broker> = wrapper.clone();
 
-        close_position(
+        let _ = close_position(
             &broker,
             "SBER",
             &Action::Buy,

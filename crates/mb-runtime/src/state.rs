@@ -7,8 +7,10 @@
 //! so that a restart looks where the previous run wrote.
 
 use mb_config::TradingConfig;
-use mb_execution::JsonStateFile;
+use mb_execution::{JsonStateFile, StateBackend};
+use mb_store::PostgresSyncClient;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const DEFAULT_STATE_DIR: &str = "data/state";
 
@@ -32,6 +34,51 @@ pub fn account_state_dir(config: &TradingConfig, index: usize) -> PathBuf {
         .unwrap_or(&account.broker);
     let root = config.state_dir.as_deref().unwrap_or(DEFAULT_STATE_DIR);
     Path::new(root).join(format!("{}-{index}", path_component(name)))
+}
+
+/// Stable identifier of account `index` in `runtime_state`: the same
+/// `name-index` stem as its state directory.
+pub fn account_state_id(config: &TradingConfig, index: usize) -> String {
+    account_state_dir(config, index)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| format!("account-{index}"))
+}
+
+/// Attach the Postgres `runtime_state` backend to a stage-A JSON document when
+/// a database is configured; without one the document stays on disk.
+pub fn attach_backend(
+    file: JsonStateFile,
+    backend: Option<&Arc<dyn StateBackend>>,
+    account_id: &str,
+    key: &str,
+) -> JsonStateFile {
+    match backend {
+        Some(backend) => file.with_backend(backend.clone(), account_id, key),
+        None => file,
+    }
+}
+
+/// The sync state backend over [`PostgresSyncClient`]: `runtime_state` rows
+/// written/read through the dedicated writer thread.
+pub struct PostgresStateBackend {
+    client: PostgresSyncClient,
+}
+
+impl PostgresStateBackend {
+    pub fn new(client: PostgresSyncClient) -> Self {
+        Self { client }
+    }
+}
+
+impl StateBackend for PostgresStateBackend {
+    fn load(&self, account_id: &str, key: &str) -> anyhow::Result<Option<serde_json::Value>> {
+        self.client.load_state(account_id, key)
+    }
+
+    fn save(&self, account_id: &str, key: &str, value: &serde_json::Value) -> anyhow::Result<()> {
+        self.client.save_state(account_id, key, value)
+    }
 }
 
 /// Open positions of an account on the AI loop, with their stop ids.

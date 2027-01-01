@@ -66,16 +66,16 @@ impl OllamaProvider {
         self.timeout
     }
 
+    /// Model name the provider was configured with.
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
     /// The request one `send_message` call puts on the wire. Exposed so a test can
     /// assert the payload carries exactly one message.
     fn request(&self, text: String) -> ChatMessageRequest {
         ChatMessageRequest::new(self.model.clone(), vec![ChatMessage::user(text)])
             .format(FormatType::Json)
-    }
-
-    /// Model name this provider is configured for.
-    pub fn model(&self) -> &str {
-        &self.model
     }
 }
 
