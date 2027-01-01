@@ -1,6 +1,12 @@
-# Spec Delta
+# workspace-layering Specification
 
-## ADDED Requirements
+## Purpose
+
+Keeps the workspace crate graph in its designed layer order - config as a leaf,
+strategies producing signals only, time injectable - verified by tests rather than
+review discipline.
+
+## Requirements
 
 ### Requirement: Crate dependency graph keeps layer order
 The workspace SHALL keep crates in a strict layer order with `mb-config` as a leaf and

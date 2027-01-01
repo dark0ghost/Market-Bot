@@ -1,6 +1,12 @@
-# Spec Delta
+# llm-gateway Specification
 
-## ADDED Requirements
+## Purpose
+
+Owns how the bot reaches LLMs: the `ChatProvider` contract, the Ollama and
+OpenAI-compatible transports, per-role provider chains with fallback and a breaker,
+the cloud-consent rule, the kill switch and provider evaluation.
+
+## Requirements
 
 ### Requirement: LLM access goes through a ChatProvider contract
 The system SHALL route every LLM call through a `ChatProvider` contract whose request

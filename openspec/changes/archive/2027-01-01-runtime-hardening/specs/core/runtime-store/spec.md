@@ -1,5 +1,12 @@
 # Spec Delta
 
+## Purpose
+
+Persists bot runtime state (account anchors, journal of orders and fills, equity curve,
+decisions with signal provenance, news with sentiment) behind a `Store` trait with a
+PostgreSQL and an in-memory implementation, so restarts keep state and a missing
+database degrades gracefully.
+
 ## ADDED Requirements
 
 ### Requirement: Runtime state persists behind a Store trait

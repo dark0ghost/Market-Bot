@@ -1,5 +1,10 @@
 # Spec Delta
 
+## Purpose
+
+Makes bot behavior observable: bot telemetry on the health server's `/metrics` and
+structured decision events traced to a JSONL stream.
+
 ## ADDED Requirements
 
 ### Requirement: Bot telemetry exposed on the health server

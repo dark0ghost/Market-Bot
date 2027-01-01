@@ -7,7 +7,9 @@ Implements the main decision-making agent that orchestrates market analysis, ris
 ## Requirements
 
 ### Requirement: Trading agent provides LLM-based decision making
-The system SHALL implement `make_decision(ctx: DecisionContext) -> TradingDecision` using an LLM provider (Ollama).
+The system SHALL implement `make_decision(ctx: DecisionContext) -> TradingDecision`
+using a `ChatProvider` from the LLM gateway, with the call timeout carried on the
+request.
 
 #### Scenario: Build prompt from decision context
 - **WHEN** `make_decision` called with context
@@ -20,6 +22,10 @@ The system SHALL implement `make_decision(ctx: DecisionContext) -> TradingDecisi
 #### Scenario: Validate decision confidence
 - **WHEN** parsed confidence < 0.0 or > 1.0
 - **THEN** clamps to [0.0, 1.0]
+
+#### Scenario: Call timeout bounds the provider
+- **WHEN** the provider exceeds the configured call timeout
+- **THEN** the decision falls back to the rule-based path instead of blocking the tick
 
 ### Requirement: Trading agent provides rule-based decision making
 The system SHALL implement `make_rule_based_decision(ctx: DecisionContext) -> TradingDecision` using deterministic rules.
