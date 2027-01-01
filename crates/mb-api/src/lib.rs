@@ -36,6 +36,9 @@ pub struct AppState {
     /// Maximum snapshot age the fast tick accepts; `/api/ready` fails when a
     /// stored snapshot is older than this.
     pub signal_max_age: std::time::Duration,
+    /// Postgres store (plan 09, stage C): orders history and equity curve are
+    /// served from here instead of live broker calls; `None` without a DB.
+    pub store: Option<Arc<dyn mb_store::Store>>,
 }
 
 /// Start the embedded Web dashboard.
@@ -52,6 +55,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/portfolio", get(routes::dashboard::portfolio))
         .route("/api/positions", get(routes::dashboard::positions))
         .route("/api/orders", get(routes::dashboard::orders))
+        .route("/api/equity", get(routes::dashboard::equity))
         .route("/api/decisions", get(routes::dashboard::decisions))
         .route("/api/analysis", get(routes::dashboard::analysis))
         .route(
@@ -262,6 +266,7 @@ mod tests {
             research_metrics: metrics,
             signals: None,
             signal_max_age: std::time::Duration::from_secs(900),
+            store: None,
         })
     }
 

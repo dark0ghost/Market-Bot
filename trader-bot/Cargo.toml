@@ -38,6 +38,7 @@ mb-mcp = { workspace = true }
 mb-analysis = { workspace = true }
 mb-broker = { workspace = true }
 mb-research = { workspace = true }
+mb-store = { workspace = true }
 mb-decision = { workspace = true }
 mb-execution = { workspace = true }
 mb-config = { workspace = true }

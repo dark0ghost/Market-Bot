@@ -185,6 +185,7 @@ trader-bot — торговый бот Market-Bot
   --export-decisions <out.jsonl>  память решений аккаунтов в датасет (JSONL)
   --regression <dataset.jsonl> регрессионный прогон текущего агента по датасету
   --regression-json <path>     сохранить отчёт регрессии в JSON
+  --export-labels <out.jsonl>  выгрузить метки новостей и исходов из БД
   -h, --help                   эта справка
   -V, --version                версия
 
@@ -500,6 +501,61 @@ async fn main() -> Result<()> {
             }
             None => Arc::new(mb_research::MemorySignalStore::new()),
         };
+    // ── 3d. Database (plan 09, stage C) ───────────────────────────────
+    // `[db].enabled` + `DATABASE_URL` (or the configured env name). Migrations
+    // run on connect; any failure falls back to the stage-A/B file behavior
+    // with a warning, so the bot still runs without a database.
+    let mut store: Option<Arc<dyn mb_store::Store>> = None;
+    let mut state_backend: Option<Arc<dyn mb_execution::StateBackend>> = None;
+    if let Some(db) = config.db.as_ref().filter(|d| d.enabled) {
+        match env::var(&db.url_env) {
+            Ok(url) if !url.trim().is_empty() => {
+                match mb_store::PostgresStore::connect(&url).await {
+                    Ok(pg) => {
+                        log::info!("Database: connected, migrations applied");
+                        store = Some(Arc::new(pg));
+                        match mb_store::PostgresSyncClient::connect(&url) {
+                            Ok(client) => {
+                                state_backend = Some(Arc::new(
+                                    runtime::state::PostgresStateBackend::new(client),
+                                ));
+                                log::info!(
+                                    "Database: restart state in runtime_state(account_id, key)"
+                                );
+                            }
+                            Err(e) => log::warn!(
+                                "Database: sync state client unavailable ({e:#}) - state stays on disk"
+                            ),
+                        }
+                    }
+                    Err(e) => {
+                        log::warn!("Database unavailable ({e:#}) - continuing without persistence")
+                    }
+                }
+            }
+            _ => log::warn!(
+                "[db].enabled is set but {} is empty - continuing without persistence",
+                db.url_env
+            ),
+        }
+    }
+
+    if let Some(out) = config::flag_value(env::args(), "--export-labels") {
+        let Some(store) = store.as_ref() else {
+            return Err(anyhow!(
+                "--export-labels requires [db].enabled and a set DATABASE_URL"
+            ));
+        };
+        use std::io::Write as _;
+        let labels = store.export_labels(100_000).await?;
+        let mut file = std::fs::File::create(&out)?;
+        for row in &labels {
+            writeln!(file, "{}", serde_json::to_string(row)?)?;
+        }
+        log::info!("export-labels: {} labels written to {out}", labels.len());
+        return Ok(());
+    }
+
     let slow_services = runtime::slow_pass::SlowServices {
         news_analyzer: news_analyzer.clone(),
         news_sentiment: llm_sentiment.clone(),
@@ -508,6 +564,7 @@ async fn main() -> Result<()> {
         research: research_agent.clone(),
         graph_researcher: graph_researcher.clone(),
         signal_store: signal_store.clone(),
+        store: store.clone(),
     };
 
     // ── 4. Init per-account brokers ───────────────────────────────────
@@ -652,6 +709,7 @@ async fn main() -> Result<()> {
             research_metrics: Some(research_metrics.clone()),
             signals: Some(signal_store.clone()),
             signal_max_age,
+            store: store.clone(),
         });
         let port = dash.port;
         let host = dash.host.clone();
@@ -676,6 +734,21 @@ async fn main() -> Result<()> {
     }
 
     // ── 8. Per-account execution ──────────────────────────────────────
+    // Calibration history survives restarts: loaded once and hydrated into
+    // each supervisor when it is built (plan 09, stage C).
+    let calibration_rows: Vec<mb_store::CalibrationOutcomeRow> = match &store {
+        Some(store) => match store.calibration_outcomes(100_000).await {
+            Ok(rows) => {
+                log::info!("Database: {} calibration outcome(s) loaded", rows.len());
+                rows
+            }
+            Err(e) => {
+                log::warn!("Database: calibration outcomes not loaded: {e:#}");
+                Vec::new()
+            }
+        },
+        None => Vec::new(),
+    };
     let services = AiServices {
         technical_analyzer: &technical_analyzer,
         news_analyzer: news_analyzer.as_ref(),
@@ -692,6 +765,8 @@ async fn main() -> Result<()> {
         llm_configured: config.llm_config.is_some(),
         signal_store: Some(signal_store.as_ref()),
         signal_max_age,
+        store: store.as_ref(),
+        calibration_outcomes: &calibration_rows,
     };
     // One shutdown watcher for the whole process, fanned out to the account
     // loop and every GridBot. Handles both Ctrl+C and SIGTERM (`docker stop`,
@@ -728,6 +803,31 @@ async fn main() -> Result<()> {
         let _ = shutdown_tx.send(true);
     });
 
+    // Outcome labeler (plan 09, stage C): turns recorded news × ticker pairs
+    // into forward-return labels once the horizon (1h, 1d, ...) has passed.
+    if let Some(store) = store.clone() {
+        let mut shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+            loop {
+                tokio::select! {
+                    _ = interval.tick() => {
+                        match mb_store::label_outcomes(store.as_ref(), chrono::Utc::now()).await {
+                            Ok(n) if n > 0 => log::info!("Database: {n} outcome label(s) written"),
+                            Ok(_) => {}
+                            Err(e) => log::warn!("Database: outcome labeler failed: {e:#}"),
+                        }
+                    }
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     // Grid accounts spawn self-cycling GridBot tasks — start them exactly once
     // before entering the loop; calling run_grid_account repeatedly would
     // duplicate bots on the same instrument.
@@ -735,12 +835,15 @@ async fn main() -> Result<()> {
     let mut ai_accounts: Vec<(&config::AccountConfig, &AccountBroker, AccountRuntime)> = Vec::new();
     for (idx, (account, account_broker)) in account_brokers.iter().enumerate() {
         if matches!(account.strategy.strategy, StrategyType::Grid) {
+            let state_id = runtime::state::account_state_id(&config, idx);
             match run_grid_account(
                 account,
                 account_broker,
                 trading_paused.clone(),
                 shutdown_rx.clone(),
                 &runtime::state::account_state_dir(&config, idx),
+                state_backend.clone(),
+                &state_id,
             )
             .await
             {
@@ -767,7 +870,13 @@ async fn main() -> Result<()> {
         // Restart state of this account: the open positions with their stop
         // ids, and the daily-loss anchor. A restart reads both back.
         let state_dir = runtime::state::account_state_dir(&config, idx);
-        let day_start_file = runtime::state::day_start_file(&state_dir);
+        let state_id = runtime::state::account_state_id(&config, idx);
+        let day_start_file = runtime::state::attach_backend(
+            runtime::state::day_start_file(&state_dir),
+            state_backend.as_ref(),
+            &state_id,
+            "day_start",
+        );
         let day_start = day_start_file
             .load()
             .unwrap_or_else(|e| {
@@ -784,7 +893,12 @@ async fn main() -> Result<()> {
             AccountRuntime {
                 tracker: PositionTracker::with_state_file(
                     Some(agent.memory.clone()),
-                    runtime::state::positions_file(&state_dir),
+                    runtime::state::attach_backend(
+                        runtime::state::positions_file(&state_dir),
+                        state_backend.as_ref(),
+                        &state_id,
+                        "positions",
+                    ),
                 ),
                 agent,
                 strategy,
