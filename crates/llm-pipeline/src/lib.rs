@@ -10,6 +10,7 @@
 pub mod chained;
 pub mod chat;
 pub mod json;
+pub mod metered;
 pub mod openai_compatible;
 pub mod provider;
 
@@ -19,5 +20,6 @@ pub use chat::{
     TokenUsage, strip_think_blocks,
 };
 pub use json::extract_json_block;
+pub use metered::{MeteredChatProvider, MeteredSnapshot};
 pub use openai_compatible::OpenAiCompatibleProvider;
 pub use provider::{DEFAULT_CALL_TIMEOUT, OllamaProvider};

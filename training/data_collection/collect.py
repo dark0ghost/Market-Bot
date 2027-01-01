@@ -150,7 +150,21 @@ def fetch_perplexica(topic: str, base_url: str, timeout: int) -> Optional[str]:
         return None
 
 
-# ─── Ollama Labeler ───────────────────────────────────────────────────
+# ─── LLM Labeler (OpenAI-compatible; plan 09 stage E) ─────────────────
+
+
+def _openai_base_url() -> str:
+    """The labeling endpoint: LLM_BASE_URL env, or the configured Ollama
+    with the OpenAI-compatible path appended (Ollama serves both APIs)."""
+    base = os.environ.get(
+        "LLM_BASE_URL", CONFIG["ollama"]["base_url"].rstrip("/") + "/v1"
+    )
+    return base.rstrip("/")
+
+
+def _openai_headers() -> dict:
+    key = os.environ.get("LLM_API_KEY", "")
+    return {"Authorization": f"Bearer {key}"} if key else {}
 
 
 def label_sentiment(text: str, label_retries: int = 3) -> tuple[Optional[str], float]:
@@ -158,20 +172,24 @@ def label_sentiment(text: str, label_retries: int = 3) -> tuple[Optional[str], f
 
 Текст: {text}"""
 
+    model = os.environ.get("LLM_MODEL", CONFIG["ollama"]["model"])
     for attempt in range(label_retries):
         try:
             resp = requests.post(
-                f"{CONFIG['ollama']['base_url']}/api/generate",
+                f"{_openai_base_url()}/chat/completions",
+                headers=_openai_headers(),
                 json={
-                    "model": CONFIG["ollama"]["model"],
-                    "prompt": prompt,
+                    "model": model,
+                    "messages": [{"role": "user", "content": prompt}],
                     "temperature": CONFIG["ollama"]["temperature"],
-                    "stream": False,
+                    "response_format": {"type": "json_object"},
                 },
                 timeout=30,
             )
             resp.raise_for_status()
-            raw = resp.json()["response"].strip()
+            raw = resp.json()["choices"][0]["message"]["content"].strip()
+            # Thinking models: the reasoning never reaches the parser.
+            raw = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL).strip()
             raw = raw.removeprefix("```json").removeprefix("```").removesuffix("```").strip()
             parsed = json.loads(raw)
             label = parsed.get("label", "neutral")
@@ -180,7 +198,7 @@ def label_sentiment(text: str, label_retries: int = 3) -> tuple[Optional[str], f
                 label = "neutral"
             return label, min(confidence, 1.0)
         except Exception as e:
-            logger.warning(f"Ollama label attempt {attempt + 1} failed: {e}")
+            logger.warning(f"LLM label attempt {attempt + 1} failed: {e}")
             time.sleep(1)
     return None, 0.0
 

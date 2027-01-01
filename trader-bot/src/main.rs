@@ -27,6 +27,47 @@ use runtime::broker_setup::{AccountBroker, init_broker};
 use runtime::strategy_setup::create_strategy;
 use runtime::timed_broker::TimedBroker;
 
+/// Builds one named transport from its `[llm]` config (plan 09, stage E):
+/// the Bearer key comes from the named env var, never from the file.
+fn llm_build_provider(
+    name: &str,
+    provider_cfg: &config::LlmProviderConfig,
+) -> Result<Arc<dyn llm_pipeline::ChatProvider>> {
+    match provider_cfg {
+        config::LlmProviderConfig::Ollama { model, host, port } => {
+            Ok(Arc::new(OllamaProvider::with_timeout(
+                model.clone(),
+                host.clone(),
+                *port,
+                provider_cfg.timeout(),
+            )))
+        }
+        config::LlmProviderConfig::OpenAiCompatible {
+            base_url,
+            model,
+            api_key_env,
+            timeout_ms: _,
+            allow_cloud: _,
+            response_format,
+            json_schema,
+        } => {
+            let mut built =
+                llm_pipeline::OpenAiCompatibleProvider::new(name, base_url.clone(), model.clone())
+                    .with_response_format_capabilities(*response_format, *json_schema);
+            if let Some(env_name) = api_key_env {
+                let key = env::var(env_name).unwrap_or_default();
+                if key.trim().is_empty() {
+                    return Err(anyhow!(
+                        "[llm].providers.{name}: {env_name} is empty — set the Bearer key in the environment"
+                    ));
+                }
+                built = built.with_api_key(key);
+            }
+            Ok(Arc::new(built))
+        }
+    }
+}
+
 /// Runs a long-lived server task under supervision (plan 09, stage D): a
 /// failure is an ERROR and the server restarts after a backoff that doubles
 /// to 30 s; a run that outlived its backoff earns a fresh 1 s attempt. A
@@ -191,10 +232,47 @@ async fn run_regression(
 
     let records = read_jsonl(std::path::Path::new(dataset))?;
     log::info!("regression: {} records from {dataset}", records.len());
-    let agent =
-        TradingAgent::new(provider, model_name.to_string(), None)?.with_call_timeout(call_timeout);
+    // The meter sits between the agent and the provider: latencies, tokens
+    // and errors come from it (plan 09, stage E provider evaluation).
+    let meter = Arc::new(llm_pipeline::MeteredChatProvider::new(provider));
+    let agent = TradingAgent::new(
+        meter.clone() as Arc<dyn llm_pipeline::ChatProvider>,
+        model_name.to_string(),
+        None,
+    )?
+    .with_call_timeout(call_timeout);
     let report = replay(&agent, &records, &ReplayConfig::default()).await;
     print!("{}", report.to_text());
+
+    // The provider evaluation on the same dataset: JSON brake ≈ the records
+    // that did not replay, latency percentiles and tokens from the meter, and
+    // the per-decision cost when a token price is provided via env.
+    let snap = meter.snapshot();
+    let json_brake = report.total.saturating_sub(report.replayed);
+    println!(
+        "provider {}: calls {}, errors {}, json brake {} ({}%)",
+        snap.provider,
+        snap.calls,
+        snap.errors,
+        json_brake,
+        json_brake
+            .checked_mul(100)
+            .and_then(|v| v.checked_div(report.total))
+            .unwrap_or(0)
+    );
+    println!("latency p50 {} ms, p95 {} ms", snap.p50_ms, snap.p95_ms);
+    let tokens = snap.prompt_tokens + snap.completion_tokens;
+    println!(
+        "tokens: {} prompt + {} completion = {}",
+        snap.prompt_tokens, snap.completion_tokens, tokens
+    );
+    if let Ok(price) = env::var("LLM_COST_PER_1M_TOKENS")
+        && let Ok(price) = price.parse::<f64>()
+    {
+        let per_decision = (tokens as f64) / 1_000_000.0 * price / report.replayed.max(1) as f64;
+        println!("cost per decision: ${per_decision:.6} (at ${price:.2} / 1M tokens)");
+    }
+
     if let Some(path) = json_out {
         std::fs::write(path, report.to_json()?)?;
         log::info!("regression: JSON report written to {path}");
@@ -215,6 +293,9 @@ trader-bot — торговый бот Market-Bot
   --export-candles <out.csv>   выгрузить свечи первого инструмента и выйти
   --export-decisions <out.jsonl>  память решений аккаунтов в датасет (JSONL)
   --regression <dataset.jsonl> регрессионный прогон текущего агента по датасету
+  --llm <provider>             провайдер для --regression: имя из [llm].providers
+                               (отчёт: совпадение действий, брак JSON, p50/p95
+                               латентности, токены, стоимость на решение)
   --regression-json <path>     сохранить отчёт регрессии в JSON
   --export-labels <out.jsonl>  выгрузить метки новостей и исходов из БД
   -h, --help                   эта справка
@@ -452,18 +533,32 @@ async fn main() -> Result<()> {
     let llm_enabled = !providers.is_empty();
 
     // Plan 08 regression run: replay exported decisions through this agent.
+    // `--llm <name>` evaluates one provider from [llm].providers instead of
+    // the decision role (plan 09, stage E provider comparison).
     if let Some(dataset) = config::flag_value(env::args(), "--regression") {
         let json_out = config::flag_value(env::args(), "--regression-json");
-        let Some(provider) = decision_provider.clone() else {
-            return Err(anyhow!(
-                "--regression needs an LLM: the gateway is disabled (LLM_DISABLED or [llm].enabled = false)"
-            ));
+        let selected = match config::flag_value(env::args(), "--llm") {
+            Some(name) => match config.llm.as_ref().and_then(|l| l.providers.get(&name)) {
+                Some(provider_cfg) => {
+                    llm_build_provider(&name, provider_cfg)?
+                }
+                None => {
+                    return Err(anyhow!(
+                        "--llm {name}: no such provider in [llm].providers"
+                    ));
+                }
+            },
+            None => decision_provider.clone().ok_or_else(|| {
+                anyhow!(
+                    "--regression needs an LLM: the gateway is disabled (LLM_DISABLED or [llm].enabled = false)"
+                )
+            })?,
         };
         return run_regression(
             &dataset,
             json_out.as_deref(),
             &model_name,
-            provider,
+            selected,
             llm_call_timeout,
         )
         .await;

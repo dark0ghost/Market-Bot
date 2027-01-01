@@ -77,6 +77,28 @@ services:
         reservations:
           memory: 4g
 
+  # Local llama.cpp server (plan 09, stage E): an OpenAI-compatible decision
+  # provider next to the bot. The GGUF comes from --hf-repo (set
+  # LLAMACPP_HF_REPO in .env, e.g. user/fin-expert-GGUF:Q4_K_M). VRAM budget:
+  # FinBERT runs in-process in the bot and the train service takes the rest,
+  # so this service gets exactly one GPU and a bounded KV cache.
+  llamacpp:
+    image: ghcr.io/ggml-org/llama.cpp:server-cuda
+    command:
+      ["--hf-repo", "${LLAMACPP_HF_REPO:?set LLAMACPP_HF_REPO in .env}",
+       "--alias", "fin-expert", "--host", "0.0.0.0", "--port", "9931",
+       "-ngl", "99", "--cache-ram", "8192"]
+    ports:
+      - "127.0.0.1:9931:9931"
+    restart: unless-stopped
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
   # Trading bot. Mount a real account.json (never commit keys); for the
   # dashboard inside the container set dashboard.host = "0.0.0.0" in the
   # config and pass DASHBOARD_TOKEN, otherwise keep it loopback-only.
