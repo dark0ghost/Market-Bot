@@ -52,3 +52,6 @@ data/state/
 /docs/superpowers/*
 
 .claude
+
+# logs
+/data/tracing.jsonl
