@@ -749,6 +749,9 @@ async fn main() -> Result<()> {
         },
         None => Vec::new(),
     };
+    // Trading-time source (plan 09, stage D): the daily-loss anchor and the
+    // MOEX gate read it; tests freeze it on the boundary.
+    let clock: Arc<dyn mb_core::Clock> = Arc::new(mb_core::SystemClock);
     let services = AiServices {
         technical_analyzer: &technical_analyzer,
         news_analyzer: news_analyzer.as_ref(),
@@ -767,6 +770,7 @@ async fn main() -> Result<()> {
         signal_max_age,
         store: store.as_ref(),
         calibration_outcomes: &calibration_rows,
+        clock: &clock,
     };
     // One shutdown watcher for the whole process, fanned out to the account
     // loop and every GridBot. Handles both Ctrl+C and SIGTERM (`docker stop`,
@@ -844,6 +848,7 @@ async fn main() -> Result<()> {
                 &runtime::state::account_state_dir(&config, idx),
                 state_backend.clone(),
                 &state_id,
+                clock.clone(),
             )
             .await
             {

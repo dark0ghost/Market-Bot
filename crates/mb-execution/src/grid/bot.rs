@@ -28,6 +28,9 @@ pub struct GridBotConfig {
     /// Where the grid's book is kept between runs; `None` starts a new grid
     /// after every restart, as before plan 09.
     pub state_file: Option<JsonStateFile>,
+    /// Trading-time source (plan 09, stage D): the daily-loss anchor follows
+    /// the MSK day through it; tests freeze it on the boundary.
+    pub clock: std::sync::Arc<dyn mb_core::Clock>,
 }
 
 /// What a restart does with the grid: continue the book of the previous run,
@@ -118,6 +121,7 @@ impl GridBot {
             grid_strategy,
             self.config.figi.clone(),
         )
+        .with_clock(self.config.clock.clone())
         .with_risk(self.config.risk.clone())
     }
 

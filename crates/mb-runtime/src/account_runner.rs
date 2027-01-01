@@ -23,7 +23,7 @@ use mb_decision::agent::{
 };
 use mb_execution::JsonStateFile;
 use mb_execution::PositionTracker;
-use mb_execution::risk_gate::{self, daily_pnl, msk_today};
+use mb_execution::risk_gate::{self, daily_pnl};
 use mb_execution::{GridBot, GridBotConfig};
 use mb_ml::nlp::FinBertInference;
 use mb_store::{CalibrationOutcomeRow, NewDecision, NewEquitySnapshot, NewFill, NewOrder, Store};
@@ -67,6 +67,9 @@ pub struct AiServices<'a> {
     pub signal_max_age: std::time::Duration,
     /// Postgres point-in-time store (plan 09, stage C); `None` without a DB.
     pub store: Option<&'a Arc<dyn Store>>,
+    /// Trading-time source (plan 09, stage D): the daily-loss anchor and the
+    /// MOEX gate follow it; tests freeze it on the boundary.
+    pub clock: &'a Arc<dyn mb_core::Clock>,
     /// Calibration outcomes loaded at startup, hydrated into a supervisor when
     /// the account first builds one.
     pub calibration_outcomes: &'a [CalibrationOutcomeRow],
@@ -78,6 +81,7 @@ pub struct AiServices<'a> {
 ///
 /// `state_dir` is the account's directory for restart state: each grid keeps
 /// its book there, so a restart resumes it instead of placing a second one.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_grid_account(
     account: &AccountConfig,
     ab: &AccountBroker,
@@ -86,6 +90,7 @@ pub async fn run_grid_account(
     state_dir: &Path,
     state_backend: Option<Arc<dyn mb_execution::StateBackend>>,
     state_id: &str,
+    clock: Arc<dyn mb_core::Clock>,
 ) -> Result<Vec<JoinHandle<()>>> {
     let aid = account.account_id.as_deref().unwrap_or("");
     let sdk = match &ab.sdk {
@@ -124,6 +129,7 @@ pub async fn run_grid_account(
             // left out here, and the grid traded on the structural check alone.
             risk: account.risk_management.clone(),
             state_file: Some(grid_file),
+            clock: clock.clone(),
         };
         let ticker2 = instrument.ticker.clone();
         let figi2 = instrument.figi.clone();
@@ -743,7 +749,7 @@ pub async fn run_ai_account(
             .unwrap_or(0.6);
         if decision.action != Action::Hold && decision.confidence >= min_confidence {
             // Market-hours gate: never place orders outside the MOEX session.
-            if !TradingCalendar::default().is_open_now() {
+            if !TradingCalendar::default().is_open_with(svc.clock.as_ref()) {
                 log::warn!(
                     "[{}] Order skipped: MOEX is closed (outside trading hours/holiday)",
                     instrument.ticker
@@ -794,8 +800,11 @@ pub async fn run_ai_account(
                     continue;
                 }
             };
-            let (pnl_today, daily_starting_balance) =
-                daily_pnl(&mut rt.day_start, msk_today(), portfolio.total_value);
+            let (pnl_today, daily_starting_balance) = daily_pnl(
+                &mut rt.day_start,
+                risk_gate::msk_today_at(svc.clock.now()),
+                portfolio.total_value,
+            );
             // The anchor outlives the process: a restart in the middle of a
             // losing day must not hand the account a fresh daily loss limit.
             if let Some(file) = &rt.day_start_file
@@ -817,7 +826,9 @@ pub async fn run_ai_account(
                     // "stops" would guard nothing.
                     let is_close = decision.action == Action::Sell
                         && decision.current_position.is_some_and(|q| q > 0);
-                    match execute_via_broker(&ab.broker, &decision, balance).await {
+                    match execute_via_broker(&ab.broker, &decision, balance, svc.clock.as_ref())
+                        .await
+                    {
                         Ok(Some(placed)) => {
                             // Only now is this a trade: the broker accepted the order.
                             // Recording at decision time filled the memory with entries
@@ -1172,6 +1183,12 @@ fn to_historic(c: &mb_core::Candle) -> HistoricCandle {
 
 #[cfg(test)]
 mod tests {
+    /// The system clock for test services: real time, injected like prod
+    /// (plan 09, stage D). Frozen clocks come from `mb_core::FixedClock`.
+    fn system_clock() -> std::sync::Arc<dyn mb_core::Clock> {
+        std::sync::Arc::new(mb_core::SystemClock)
+    }
+
     use super::daily_pnl;
     use chrono::NaiveDate;
 
@@ -1287,6 +1304,7 @@ mod tests {
             sentiment: PanickingSentiment,
             fundamental: FundamentalDataService,
             ollama: OllamaProvider,
+            clock: Arc<dyn mb_core::Clock>,
         }
 
         impl Offline {
@@ -1301,6 +1319,7 @@ mod tests {
                         "http://127.0.0.1".to_string(),
                         1,
                     ),
+                    clock: super::system_clock(),
                 }
             }
 
@@ -1323,6 +1342,7 @@ mod tests {
                     signal_max_age: std::time::Duration::from_secs(900),
                     store: None,
                     calibration_outcomes: &[],
+                    clock: &self.clock,
                 }
             }
         }
@@ -1700,6 +1720,7 @@ mod tests {
                 signal_max_age: Duration::from_secs(900),
                 store: db,
                 calibration_outcomes: &[],
+                clock: &super::system_clock(),
             };
             let feed = AnalysisFeed::new();
             let mut regimes = std::collections::HashMap::new();
@@ -1945,6 +1966,7 @@ mod tests {
                 signal_max_age: Duration::from_secs(900),
                 store: None,
                 calibration_outcomes: &[],
+                clock: &super::system_clock(),
             };
             let feed = AnalysisFeed::new();
             let mut regimes = std::collections::HashMap::new();

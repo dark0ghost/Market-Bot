@@ -56,6 +56,8 @@ pub struct PositionTracker {
     adopted: Vec<String>,
     /// Stop orders of the positions the last [`Self::sync`] dropped.
     orphaned_stops: Vec<String>,
+    /// Trading-time source (plan 09, stage D); tests freeze it.
+    clock: std::sync::Arc<dyn mb_core::Clock>,
 }
 
 impl PositionTracker {
@@ -66,7 +68,15 @@ impl PositionTracker {
             state: None,
             adopted: Vec::new(),
             orphaned_stops: Vec::new(),
+            clock: std::sync::Arc::new(mb_core::SystemClock),
         }
+    }
+
+    /// Override the time source (plan 09, stage D): a test walks `opened_at`
+    /// across a session or day boundary without sleeping.
+    pub fn with_clock(mut self, clock: std::sync::Arc<dyn mb_core::Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Track positions and mirror them to `file`, starting from what it holds.
@@ -127,7 +137,7 @@ impl PositionTracker {
             action,
             stop_loss,
             take_profit,
-            opened_at: Utc::now(),
+            opened_at: self.clock.now(),
             pending,
             entry_order_id,
             stop_order_ids: Vec::new(),
@@ -432,7 +442,7 @@ impl PositionTracker {
                 },
                 stop_loss: None,
                 take_profit: None,
-                opened_at: Utc::now(),
+                opened_at: self.clock.now(),
                 pending: false,
                 entry_order_id: None,
                 stop_order_ids: Vec::new(),
@@ -481,6 +491,8 @@ impl PositionTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::TimeZone;
+    use mb_core::Clock as _;
 
     fn make_tracker() -> PositionTracker {
         PositionTracker::new(None)
@@ -802,5 +814,21 @@ mod tests {
         // A third start finds nothing to restore.
         let again = PositionTracker::with_state_file(None, scratch.file());
         assert!(again.positions().is_empty());
+    }
+
+    /// `opened_at` follows the injected clock (plan 09, stage D): a test
+    /// pins the entry instant instead of sleeping around `Utc::now()`.
+    #[test]
+    fn opened_at_follows_the_injected_clock() {
+        let clock = Arc::new(mb_core::FixedClock::at(
+            chrono::Utc
+                .with_ymd_and_hms(2026, 12, 31, 15, 44, 0)
+                .unwrap(),
+        ));
+        let mut tracker = make_tracker().with_clock(clock.clone());
+        tracker.open("SBER", 250.0, 10.0, Action::Buy, Some(242.0), Some(270.0));
+        assert_eq!(tracker.positions()[0].opened_at, clock.now());
+        clock.advance(chrono::Duration::hours(1));
+        assert_ne!(tracker.positions()[0].opened_at, clock.now());
     }
 }

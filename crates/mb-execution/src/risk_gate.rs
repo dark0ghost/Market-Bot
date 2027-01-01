@@ -2,7 +2,13 @@ use mb_core::risk::RiskManagementConfig;
 
 /// Today's date on the Moscow exchange calendar (MSK = UTC+3).
 pub fn msk_today() -> chrono::NaiveDate {
-    (chrono::Utc::now() + chrono::Duration::hours(3)).date_naive()
+    msk_today_at(mb_core::Clock::now(&mb_core::SystemClock))
+}
+
+/// [`msk_today`] for an injected instant: the MSK day rolls over at 21:00 UTC,
+/// not midnight, and the daily-loss breaker must follow that instant exactly.
+pub fn msk_today_at(now: chrono::DateTime<chrono::Utc>) -> chrono::NaiveDate {
+    (now + chrono::Duration::hours(3)).date_naive()
 }
 
 /// PnL since the first equity reading of `today`, plus the baseline it is
@@ -283,5 +289,39 @@ mod tests {
             PreTradeCheck::Reject(msg) => assert!(msg.contains("daily loss limit reached")),
             other => panic!("expected reject, got {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+    use chrono::TimeZone;
+    use mb_core::Clock as _;
+
+    /// The MSK day rolls over at 21:00 UTC, not midnight: the daily-loss
+    /// anchor must re-baseline exactly on that minute (plan 09, stage D).
+    #[test]
+    fn msk_day_rolls_over_at_21_utc() {
+        let clock = mb_core::FixedClock::at(
+            chrono::Utc
+                .with_ymd_and_hms(2026, 12, 31, 20, 59, 0)
+                .unwrap(),
+        );
+        assert_eq!(msk_today_at(clock.now()).to_string(), "2026-12-31");
+        clock.advance(chrono::Duration::minutes(1));
+        assert_eq!(msk_today_at(clock.now()).to_string(), "2027-01-01");
+
+        // And the daily PnL follows the same instant: the anchor set at
+        // 23:59 MSK is history one minute later.
+        let mut anchor = None;
+        let (_, start_old) = daily_pnl(
+            &mut anchor,
+            msk_today_at(clock.now() - chrono::Duration::minutes(1)),
+            1000.0,
+        );
+        let (pnl, start_new) = daily_pnl(&mut anchor, msk_today_at(clock.now()), 990.0);
+        assert_eq!(start_old, 1000.0);
+        assert_eq!(start_new, 990.0, "the new MSK day re-baselines");
+        assert_eq!(pnl, 0.0, "a fresh day starts without losses");
     }
 }

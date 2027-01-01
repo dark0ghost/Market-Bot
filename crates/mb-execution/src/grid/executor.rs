@@ -49,6 +49,8 @@ pub struct GridExecutor {
     day_start: Option<(chrono::NaiveDate, f64)>,
     /// The book came from a previous run.
     restored: bool,
+    /// Trading-time source; tests freeze it on day boundaries.
+    clock: std::sync::Arc<dyn mb_core::Clock>,
 }
 
 /// Notional value of one grid order. `order_size` is in lots, so it is scaled
@@ -161,8 +163,12 @@ fn check_level(
 
 /// Today's PnL for this grid, anchored on the first equity reading of the MSK
 /// day. Mirrors the AI loop's breaker so both paths halt on the same threshold.
-fn daily_pnl_msk(anchor: &mut Option<(chrono::NaiveDate, f64)>, equity: f64) -> (f64, f64) {
-    risk_gate::daily_pnl(anchor, risk_gate::msk_today(), equity)
+fn daily_pnl_msk_at(
+    anchor: &mut Option<(chrono::NaiveDate, f64)>,
+    equity: f64,
+    now: chrono::DateTime<chrono::Utc>,
+) -> (f64, f64) {
+    risk_gate::daily_pnl(anchor, risk_gate::msk_today_at(now), equity)
 }
 
 impl GridExecutor {
@@ -184,7 +190,15 @@ impl GridExecutor {
             risk: None,
             day_start: None,
             restored: false,
+            clock: std::sync::Arc::new(mb_core::SystemClock),
         }
+    }
+
+    /// Override the time source (plan 09, stage D): tests freeze the clock to
+    /// walk the daily-loss anchor across an MSK midnight.
+    pub fn with_clock(mut self, clock: std::sync::Arc<dyn mb_core::Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Apply the account's risk limits to every grid order.
@@ -345,7 +359,8 @@ impl GridExecutor {
             let order_value = level_order_value(self.order_size, specs.lot_size, level.price);
             // Fail closed: without balance/positions the limits can't be checked.
             let snap = self.position_manager.account_snapshot().await?;
-            let (pnl_today, day_start) = daily_pnl_msk(&mut self.day_start, snap.equity);
+            let (pnl_today, day_start) =
+                daily_pnl_msk_at(&mut self.day_start, snap.equity, self.clock.now());
             if let PreTradeCheck::Reject(reason) = check_level(
                 &action,
                 order_value,
@@ -602,6 +617,31 @@ pub struct RebalanceResult {
 mod tests {
     use super::*;
     use crate::JsonStateFile;
+    use chrono::TimeZone;
+
+    /// The grid's daily-loss anchor re-baselines exactly on the MSK midnight
+    /// (21:00 UTC), driven by the injected clock (plan 09, stage D).
+    #[test]
+    fn grid_anchor_rebaselines_on_the_msk_midnight() {
+        use mb_core::{Clock as _, FixedClock};
+        let clock = FixedClock::at(
+            chrono::Utc
+                .with_ymd_and_hms(2026, 12, 31, 20, 58, 0)
+                .unwrap(),
+        );
+        let mut anchor = None;
+        let (pnl, start) = daily_pnl_msk_at(&mut anchor, 1000.0, clock.now());
+        assert_eq!((pnl, start), (0.0, 1000.0));
+        // 20:59 UTC is still the same MSK day: the anchor holds.
+        clock.advance(chrono::Duration::minutes(1));
+        let (pnl, _) = daily_pnl_msk_at(&mut anchor, 950.0, clock.now());
+        assert!((pnl - (-50.0)).abs() < 1e-9, "losses count on the same day");
+        // 21:01 UTC: the next MSK day re-baselines to the current equity.
+        clock.advance(chrono::Duration::minutes(2));
+        let (pnl, start) = daily_pnl_msk_at(&mut anchor, 940.0, clock.now());
+        assert_eq!((pnl, start), (0.0, 940.0), "a new MSK day starts clean");
+    }
+
     use mb_config::GridConfig;
     use mb_core::OrderStatus;
 

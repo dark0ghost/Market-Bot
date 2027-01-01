@@ -44,6 +44,7 @@ pub async fn execute_via_broker(
     broker: &Arc<dyn Broker>,
     decision: &agent::TradingDecision,
     balance: f64,
+    clock: &dyn mb_core::Clock,
 ) -> Result<Option<PlacedOrder>> {
     let action = match decision.action {
         Action::Buy => OrderAction::Buy,
@@ -83,7 +84,7 @@ pub async fn execute_via_broker(
     let client_order_id = format!(
         "mb_{}_{}",
         decision.ticker.to_lowercase(),
-        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        clock.now().timestamp_nanos_opt().unwrap_or(0)
     );
     let request = OrderRequest {
         instrument: decision.ticker.clone(),
@@ -337,9 +338,14 @@ mod tests {
         let mock = MockBroker::new("test".to_string(), 1_000_000.0);
         mock.set_price("SBER", 100.0).await;
         let broker: Arc<dyn Broker> = Arc::new(mock);
-        let res = execute_via_broker(&broker, &buy_decision(100.0), 1_000_000.0)
-            .await
-            .expect("fills");
+        let res = execute_via_broker(
+            &broker,
+            &buy_decision(100.0),
+            1_000_000.0,
+            &mb_core::SystemClock,
+        )
+        .await
+        .expect("fills");
         let placed = res.expect("Some(PlacedOrder)");
         assert!(!placed.order_id.is_empty());
         assert!(placed.quantity > 0);
@@ -355,7 +361,7 @@ mod tests {
         let broker: Arc<dyn Broker> = Arc::new(MockBroker::new("test".to_string(), 1.0));
         let mut decision = buy_decision(100.0);
         decision.order_type = OrderType::Market;
-        let res = execute_via_broker(&broker, &decision, 1_000_000.0).await;
+        let res = execute_via_broker(&broker, &decision, 1_000_000.0, &mb_core::SystemClock).await;
         assert!(res.is_err());
     }
 
@@ -366,7 +372,7 @@ mod tests {
         let mut d = buy_decision(100.0);
         d.position_size_pct = 0.01;
         assert!(
-            execute_via_broker(&broker, &d, 1.0)
+            execute_via_broker(&broker, &d, 1.0, &mb_core::SystemClock)
                 .await
                 .unwrap()
                 .is_none()
@@ -379,7 +385,7 @@ mod tests {
         let mut d = buy_decision(100.0);
         d.action = Action::Hold;
         assert!(
-            execute_via_broker(&broker, &d, 1_000_000.0)
+            execute_via_broker(&broker, &d, 1_000_000.0, &mb_core::SystemClock)
                 .await
                 .unwrap()
                 .is_none()
@@ -405,10 +411,15 @@ mod tests {
         let mock = MockBroker::new("test".to_string(), 1_000_000.0);
         mock.set_price("SBER", 100.0).await;
         let broker: Arc<dyn Broker> = Arc::new(mock);
-        execute_via_broker(&broker, &buy_decision(100.0), 1_000_000.0)
-            .await
-            .unwrap()
-            .expect("entry filled");
+        execute_via_broker(
+            &broker,
+            &buy_decision(100.0),
+            1_000_000.0,
+            &mb_core::SystemClock,
+        )
+        .await
+        .unwrap()
+        .expect("entry filled");
         let before = broker.position("SBER").await.unwrap();
         assert!(before.is_some(), "entry must leave a broker position");
 
