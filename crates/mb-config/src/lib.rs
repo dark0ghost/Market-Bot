@@ -2,8 +2,12 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
 
+pub mod perplexica;
+pub mod research;
 pub mod strategy_params;
 
+pub use perplexica::{ModelConfig, PerplexicaConfig};
+pub use research::ResearchGraphConfig;
 pub use strategy_params::{IntervalConfig, MeanReversionConfig, MomentumConfig};
 
 /// Main trading bot configuration (extended)
@@ -103,9 +107,6 @@ impl Default for DbConfig {
         }
     }
 }
-
-/// Perplexica search settings (defined in `mb-mcp`, re-exported for config files).
-pub use mb_mcp::perplexica::PerplexicaConfig;
 
 /// API credentials
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -306,10 +307,6 @@ pub struct StrategyParameters {
     #[serde(default)]
     pub interval_config: Option<IntervalConfig>,
 }
-
-/// Multi-step research graph settings (defined in `mb-research`, re-exported
-/// for config files).
-pub use mb_research::ResearchGraphConfig;
 
 /// What a grid does with working orders on its instrument that it has no record
 /// of: what a crash of an older version left behind, a lost state file, or an
