@@ -7,8 +7,19 @@ description = "ML inference: FinBERT ONNX session pool with hot-reload"
 license.workspace = true
 publish = false
 
+[features]
+default = ["ort-download-binaries"]
+# Self-contained build: ort downloads prebuilt ONNX Runtime binaries at build time
+# and links them in (no system ONNX Runtime required).
+ort-download-binaries = ["ort/download-binaries", "ort/copy-dylibs"]
+# Disk-saving build: dlopen the system libonnxruntime at runtime instead of
+# embedding it into target/. Requires ORT >= 1.17 on the host
+# (Debian/Parrot: `apt install libonnxruntime-dev`). The library is resolved via
+# ORT_DYLIB_PATH or the default dlopen search path; see session.rs::configure_ort_dylib.
+ort-system-dylib = ["ort/load-dynamic"]
+
 [dependencies]
-ort = { version = "2.0.0-rc.12", features = ["ndarray", "half"] }
+ort = { version = "2.0.0-rc.12", default-features = false, features = ["std", "ndarray", "tracing", "half", "tls-native"] }
 ndarray = "0.16"
 tokenizers = "0.21"
 notify = "7.0"
