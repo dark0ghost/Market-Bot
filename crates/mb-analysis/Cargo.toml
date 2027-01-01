@@ -11,10 +11,8 @@ publish = false
 mb-core = { workspace = true }
 mb-ml = { workspace = true }
 llm-pipeline = { workspace = true }
-ta = "0.5.0"
-fin-primitives = { version = "4.0.1", default-features = false, features = ["indicators"] }
+ta-lib = "0.8.4"
 quick-xml = "0.41"
-rust_decimal = "1.42"
 t-invest-sdk = "0.18.0"
 reqwest = { workspace = true, features = ["json"] }
 chrono = { version = "0.4.38", features = ["serde"] }
