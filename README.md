@@ -254,6 +254,33 @@ cargo run -p trader-bot -- --regression data/decisions.jsonl \
 | `db.enabled` | bool | Включить Postgres-хранилище состояния и истории (по умолчанию `false` — файлы и память) |
 | `db.url_env` | string | Имя переменной окружения с URL Postgres (по умолчанию `DATABASE_URL`) |
 
+Секция `[llm]` (план 09, этап E) делает провайдера LLM конфигом, без правки кода:
+
+```json
+"llm": {
+  "enabled": true,
+  "providers": {
+    "llamacpp": { "kind": "openai_compatible", "base_url": "http://llamacpp:9931/v1", "model": "fin-expert", "timeout_ms": 5000 },
+    "ollama":   { "kind": "ollama", "host": "ollama", "port": 11434, "model": "fin-expert" },
+    "zai":      { "kind": "openai_compatible", "base_url": "https://api.z.ai/api/paas/v4", "model": "glm-5.4", "api_key_env": "ZAI_API_KEY", "timeout_ms": 30000, "allow_cloud": true }
+  },
+  "roles": {
+    "decision":  { "use": ["llamacpp", "zai"] },
+    "sentiment": { "use": ["llamacpp"] },
+    "research":  { "use": ["llamacpp", "zai"] }
+  }
+}
+```
+
+Роли — порядок fallback (`ChainedProvider` с breaker'ом: три неудачи подряд
+отключают провайдера на 30 с). Ключи — только через env (`api_key_env`), в
+конфиге их нет. Облачный эндпоинт требует явного `allow_cloud: true` — промпт
+решения несёт состояние портфеля. Глобальный выключатель: `LLM_DISABLED=1` или
+`"enabled": false` — транспорт не строится, AI-аккаунты уходят в rule-based,
+research выключен, при старте WARN перечисляет затронутые аккаунты. Легаси
+`llm_config {model, host, port}` продолжает работать как провайдер `ollama`
+для всех ролей; если задана `[llm]`, она имеет приоритет.
+
 ## 📈 Торговые стратегии
 
 ### 1. Grid Bot (Сеточная торговля)

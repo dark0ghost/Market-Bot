@@ -315,33 +315,155 @@ async fn main() -> Result<()> {
     }
 
     // ── 2. LLM ────────────────────────────────────────────────────────
-    // The legacy `llm_config {model, host, port}` is the Ollama provider for
-    // every role (plan 09, stage E: the `[llm]` section adds more).
+    // The stage-E gateway (plan 09): `[llm]` names providers and wires them
+    // into roles; the legacy `llm_config {model, host, port}` keeps working as
+    // one Ollama provider for every role. `LLM_DISABLED=1` or
+    // `[llm].enabled = false` builds no transport at all: AI accounts fall
+    // back to rule-based and research stays off.
     let llm_config = config.llm_config.as_ref();
     let llm_call_timeout =
         std::time::Duration::from_secs(llm_config.map(|c| c.timeout_secs).unwrap_or(120).max(1));
-    let ollama: Arc<dyn llm_pipeline::ChatProvider> = Arc::new(match llm_config {
-        Some(c) => OllamaProvider::with_timeout(
-            c.model.clone(),
-            c.host.clone(),
-            c.port,
-            std::time::Duration::from_secs(c.timeout_secs),
-        ),
-        None => OllamaProvider::default(),
-    });
     let model_name = llm_config
         .map(|c| c.model.clone())
         .unwrap_or_else(|| "fin-expert".to_string());
-    log::info!("LLM: {}", model_name);
+
+    let llm_off_reason = if env::var("LLM_DISABLED").as_deref() == Ok("1") {
+        Some("LLM_DISABLED=1".to_string())
+    } else if let Some(llm) = &config.llm {
+        (!llm.enabled).then(|| "[llm].enabled = false".to_string())
+    } else {
+        None
+    };
+
+    // Providers by name: from `[llm].providers`, or the single legacy Ollama.
+    let mut providers: std::collections::BTreeMap<String, Arc<dyn llm_pipeline::ChatProvider>> =
+        std::collections::BTreeMap::new();
+    if llm_off_reason.is_none() {
+        match &config.llm {
+            Some(llm) => {
+                for (name, provider_cfg) in &llm.providers {
+                    let built: anyhow::Result<Arc<dyn llm_pipeline::ChatProvider>> =
+                        match provider_cfg {
+                            config::LlmProviderConfig::Ollama { model, host, port } => {
+                                Ok(Arc::new(OllamaProvider::with_timeout(
+                                    model.clone(),
+                                    host.clone(),
+                                    *port,
+                                    provider_cfg.timeout(),
+                                )))
+                            }
+                            config::LlmProviderConfig::OpenAiCompatible {
+                                base_url,
+                                model,
+                                api_key_env,
+                                timeout_ms: _,
+                                allow_cloud: _,
+                                response_format,
+                                json_schema,
+                            } => {
+                                let mut built = llm_pipeline::OpenAiCompatibleProvider::new(
+                                    name.clone(),
+                                    base_url.clone(),
+                                    model.clone(),
+                                )
+                                .with_response_format_capabilities(*response_format, *json_schema);
+                                if let Some(env_name) = api_key_env {
+                                    let key = env::var(env_name).unwrap_or_default();
+                                    if key.trim().is_empty() {
+                                        return Err(anyhow!(
+                                            "[llm].providers.{name}: {} is empty — set the Bearer key in the environment",
+                                            env_name
+                                        ));
+                                    }
+                                    built = built.with_api_key(key);
+                                }
+                                Ok(Arc::new(built))
+                            }
+                        };
+                    providers.insert(name.clone(), built?);
+                }
+            }
+            None => {
+                providers.insert(
+                    "ollama".to_string(),
+                    Arc::new(match llm_config {
+                        Some(c) => OllamaProvider::with_timeout(
+                            c.model.clone(),
+                            c.host.clone(),
+                            c.port,
+                            std::time::Duration::from_secs(c.timeout_secs),
+                        ),
+                        None => OllamaProvider::default(),
+                    }),
+                );
+            }
+        }
+    }
+
+    // Resolve one role: its chain through a ChainedProvider, or the single
+    // provider when the chain has one member.
+    let resolve_role = |role: config::LlmRole| -> Option<Arc<dyn llm_pipeline::ChatProvider>> {
+        match &config.llm {
+            Some(llm) => {
+                let names = llm.resolve_role(role);
+                let members: Vec<Arc<dyn llm_pipeline::ChatProvider>> = names
+                    .iter()
+                    .filter_map(|n| providers.get(n).cloned())
+                    .collect();
+                match members.len() {
+                    0 => None,
+                    1 => Some(members.into_iter().next().unwrap()),
+                    _ => Some(Arc::new(llm_pipeline::ChainedProvider::new(
+                        format!("{role:?}").to_lowercase(),
+                        members,
+                    ))),
+                }
+            }
+            None => providers.values().next().cloned(),
+        }
+    };
+    let decision_provider = resolve_role(config::LlmRole::Decision);
+    let sentiment_provider = resolve_role(config::LlmRole::Sentiment);
+    let research_provider = resolve_role(config::LlmRole::Research);
+
+    // The kill switch speaks once, naming the affected accounts.
+    if let Some(reason) = &llm_off_reason {
+        let affected: Vec<String> = config
+            .accounts
+            .iter()
+            .filter(|a| {
+                a.strategy.strategy.uses_ai_inputs()
+                    && a.strategy.parameters.ai_config.as_ref().is_some_and(|c| {
+                        c.use_llm || c.decision_mode == config::DecisionMode::Supervisor
+                    })
+            })
+            .map(|a| a.account_id.clone().unwrap_or_else(|| a.broker.clone()))
+            .collect();
+        log::warn!(
+            "LLM gateway is off ({}): AI accounts go rule-based and research stays off{}",
+            reason,
+            if affected.is_empty() {
+                String::new()
+            } else {
+                format!("; affected accounts: {}", affected.join(", "))
+            }
+        );
+    }
+    let llm_enabled = !providers.is_empty();
 
     // Plan 08 regression run: replay exported decisions through this agent.
     if let Some(dataset) = config::flag_value(env::args(), "--regression") {
         let json_out = config::flag_value(env::args(), "--regression-json");
+        let Some(provider) = decision_provider.clone() else {
+            return Err(anyhow!(
+                "--regression needs an LLM: the gateway is disabled (LLM_DISABLED or [llm].enabled = false)"
+            ));
+        };
         return run_regression(
             &dataset,
             json_out.as_deref(),
             &model_name,
-            ollama.clone(),
+            provider,
             llm_call_timeout,
         )
         .await;
@@ -369,10 +491,15 @@ async fn main() -> Result<()> {
     };
     let use_finbert = any_ai_flag(|c| c.use_finbert);
     let use_perplexica = any_ai_flag(|c| c.use_perplexica);
-    // Fallback sentiment (Ollama LLM); FinBERT is built only when requested.
-    let llm_sentiment: Arc<dyn NewsSentimentAnalyzer> = Arc::new(
-        NewsLlmService::new(ollama.clone(), model_name.clone()).with_call_timeout(llm_call_timeout),
-    );
+    // Fallback sentiment: the gateway's sentiment role, or the disabled
+    // stand-in when the gateway is off (the news pipeline tolerates the
+    // error and falls back to the base analysis; FinBERT is per-account).
+    let llm_sentiment: Arc<dyn NewsSentimentAnalyzer> = match sentiment_provider.clone() {
+        Some(provider) => Arc::new(
+            NewsLlmService::new(provider, model_name.clone()).with_call_timeout(llm_call_timeout),
+        ),
+        None => Arc::new(mb_analysis::DisabledSentiment),
+    };
     // The ONNX session is kept alongside the trait object: the supervisor
     // ensemble's FinBertPredictor needs it directly, not behind the
     // NewsSentimentAnalyzer trait.
@@ -398,39 +525,44 @@ async fn main() -> Result<()> {
 
     // One metrics registry shared by the legacy agent and the graph runner.
     let research_metrics = Arc::new(mb_research::ResearchMetrics::new());
-    let research_agent: Option<Arc<ResearchAgent>> = match (&config.perplexica, use_perplexica) {
-        (Some(cfg), true) => {
-            log::info!(
-                "Market research: Perplexica at {} ({})",
-                cfg.url,
-                if cfg.use_mcp { "MCP" } else { "REST" }
-            );
-            let agent = if cfg.use_mcp {
-                ResearchAgent::with_mcp(cfg).await
-            } else {
-                ResearchAgent::new(cfg)
-            };
-            // Plan 08 stage 0: persist reports as JSON per ticker. Default
-            // directory — the memory_path directory of the first account
-            // that configures one.
-            let store = build_research_store(&config);
-            let agent = match store {
-                Some(store) => {
-                    log::info!(
-                        "Market research: reports stored in {}",
-                        store_dir_description(&config)
-                    );
-                    agent.with_store(store)
-                }
-                None => agent,
-            };
-            Some(Arc::new(agent.with_metrics(research_metrics.clone())))
+    let research_agent: Option<Arc<ResearchAgent>> = if llm_off_reason.is_some() {
+        // Plan 09 stage E: research stays off without an LLM transport.
+        None
+    } else {
+        match (&config.perplexica, use_perplexica) {
+            (Some(cfg), true) => {
+                log::info!(
+                    "Market research: Perplexica at {} ({})",
+                    cfg.url,
+                    if cfg.use_mcp { "MCP" } else { "REST" }
+                );
+                let agent = if cfg.use_mcp {
+                    ResearchAgent::with_mcp(cfg).await
+                } else {
+                    ResearchAgent::new(cfg)
+                };
+                // Plan 08 stage 0: persist reports as JSON per ticker. Default
+                // directory — the memory_path directory of the first account
+                // that configures one.
+                let store = build_research_store(&config);
+                let agent = match store {
+                    Some(store) => {
+                        log::info!(
+                            "Market research: reports stored in {}",
+                            store_dir_description(&config)
+                        );
+                        agent.with_store(store)
+                    }
+                    None => agent,
+                };
+                Some(Arc::new(agent.with_metrics(research_metrics.clone())))
+            }
+            (None, true) => {
+                log::warn!("use_perplexica is set but no [perplexica] config section - skipping");
+                None
+            }
+            _ => None,
         }
-        (None, true) => {
-            log::warn!("use_perplexica is set but no [perplexica] config section - skipping");
-            None
-        }
-        _ => None,
     };
 
     // ── 3a2. Finam MCP data tool (analysis-only) ──────────────────────
@@ -514,17 +646,25 @@ async fn main() -> Result<()> {
     };
 
     // ── 3b. Research graph (plan 08, off by default) ──────────────────
+    // Needs a research provider: with the gateway off it stays off (plan 09,
+    // stage E).
     let graph_researcher: Option<Arc<mb_research::research_graph::ResearchGraphRunner>> =
-        match config.research.as_ref().filter(|r| r.enabled) {
+        match config
+            .research
+            .as_ref()
+            .filter(|r| r.enabled)
+            .filter(|_| research_provider.is_some())
+        {
             Some(cfg) => {
                 let perplexica_cfg = config
                     .perplexica
                     .as_ref()
                     .ok_or_else(|| anyhow!("[research].enabled requires a [perplexica] section"))?;
+                let research_llm = research_provider.clone().expect("filtered above");
                 match mb_research::research_graph::ResearchGraphRunner::from_config(
                     cfg,
                     perplexica_cfg,
-                    ollama.clone(),
+                    research_llm,
                     research_metrics.clone(),
                 )
                 .await
@@ -721,7 +861,13 @@ async fn main() -> Result<()> {
             .and_then(|a| a.memory_path.clone())
             .map(std::path::PathBuf::from);
         let aid = account.account_id.as_deref().unwrap_or("");
-        let agent = match TradingAgent::new(ollama.clone(), model_name.clone(), memory_path) {
+        // With the gateway off the agent still exists (memory, rule-based
+        // decisions) but its provider never answers: `llm_configured` is
+        // false, so no LLM call is attempted.
+        let decision_llm: Arc<dyn llm_pipeline::ChatProvider> = decision_provider
+            .clone()
+            .unwrap_or_else(|| Arc::new(llm_pipeline::ChainedProvider::new("off", Vec::new())));
+        let agent = match TradingAgent::new(decision_llm, model_name.clone(), memory_path) {
             Ok(a) => Arc::new(a.with_call_timeout(llm_call_timeout)),
             Err(e) => {
                 log::error!("Failed to init TradingAgent for {}: {} - skipping", aid, e);
@@ -825,20 +971,26 @@ async fn main() -> Result<()> {
     // Trading-time source (plan 09, stage D): the daily-loss anchor and the
     // MOEX gate read it; tests freeze it on the boundary.
     let clock: Arc<dyn mb_core::Clock> = Arc::new(mb_core::SystemClock);
+    // The services-facing decision provider: a never-answering empty chain
+    // when the gateway is off (every call errors immediately; nothing calls
+    // it because `llm_configured` is false).
+    let decision_provider_for_services: Arc<dyn llm_pipeline::ChatProvider> = decision_provider
+        .clone()
+        .unwrap_or_else(|| Arc::new(llm_pipeline::ChainedProvider::new("off", Vec::new())));
     let services = AiServices {
         technical_analyzer: &technical_analyzer,
         news_analyzer: news_analyzer.as_ref(),
         news_sentiment: llm_sentiment.as_ref(),
         finbert_sentiment: finbert_sentiment.as_ref(),
         fundamental_data: fundamental_data.as_ref(),
-        ollama: &ollama,
+        ollama: &decision_provider_for_services,
         model_name: &model_name,
         research: research_agent.as_ref(),
         finbert: finbert_inference.clone(),
         graph_researcher: graph_researcher.as_ref(),
         finam_data: finam_data.as_deref(),
         tinvest_data: tinvest_data.as_deref(),
-        llm_configured: config.llm_config.is_some(),
+        llm_configured: llm_enabled,
         signal_store: Some(signal_store.as_ref()),
         signal_max_age,
         store: store.as_ref(),

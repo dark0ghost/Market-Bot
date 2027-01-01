@@ -617,7 +617,7 @@ pub async fn run_ai_account(
         let decision_snapshot = DecisionSnapshot::from_context(&ctx);
         let mut decision_path_label = if strategy.is_some() {
             "rule"
-        } else if decision_mode == DecisionMode::Supervisor {
+        } else if decision_mode == DecisionMode::Supervisor && svc.llm_configured {
             "supervisor"
         } else if llm_config_enabled(account, svc) {
             "llm"
@@ -642,7 +642,7 @@ pub async fn run_ai_account(
                     hold_decision(&instrument.ticker, current_price, "strategy error")
                 }
             }
-        } else if decision_mode == DecisionMode::Supervisor {
+        } else if decision_mode == DecisionMode::Supervisor && svc.llm_configured {
             let supervisor = rt.supervisor.get_or_insert_with(|| {
                 let mut supervisor = SupervisorAgent::new(
                     svc.ollama.clone(),
@@ -710,7 +710,7 @@ pub async fn run_ai_account(
         decision.signal_computed_at = signal_computed_at;
         let provider_label: &str = if strategy.is_some() {
             "strategy"
-        } else if decision_mode == DecisionMode::Supervisor {
+        } else if decision_mode == DecisionMode::Supervisor && svc.llm_configured {
             "supervisor"
         } else if decision_path_label == "llm" {
             agent.model_name()

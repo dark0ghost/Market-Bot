@@ -245,6 +245,24 @@ impl NewsSentimentAnalyzer for NewsLlmService {
     }
 }
 
+/// The gateway-off stand-in (plan 09, stage E): answers with an error, which
+/// the news pipeline already tolerates by falling back to the base analysis.
+/// Decisions go rule-based and research stays off when the transport is not
+/// built at all.
+pub struct DisabledSentiment;
+
+#[async_trait]
+impl NewsSentimentAnalyzer for DisabledSentiment {
+    async fn analyze_news_batch(
+        &self,
+        _ticker: &str,
+        _company_name: &str,
+        _items: &[NewsItem],
+    ) -> Result<BatchSentimentResult> {
+        Err(anyhow::anyhow!("LLM gateway is disabled"))
+    }
+}
+
 /// Parse a JSON object out of an LLM reply, or `Err` when there is none.
 ///
 /// A junk reply used to degrade to an all-defaults object, which is

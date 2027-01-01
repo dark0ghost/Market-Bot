@@ -2,10 +2,12 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
 
+pub mod llm_gateway;
 pub mod perplexica;
 pub mod research;
 pub mod strategy_params;
 
+pub use llm_gateway::{LlmGatewayConfig, LlmProviderConfig, LlmRole, LlmRoles};
 pub use perplexica::{ModelConfig, PerplexicaConfig};
 pub use research::ResearchGraphConfig;
 pub use strategy_params::{IntervalConfig, MeanReversionConfig, MomentumConfig};
@@ -19,6 +21,10 @@ pub struct TradingConfig {
     pub accounts: Vec<AccountConfig>,
     pub mode: WorkingMode,
     pub llm_config: Option<LlmConfig>,
+    /// The stage-E gateway (plan 09): named providers and role chains. When
+    /// present it takes precedence over the legacy `llm_config`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm: Option<LlmGatewayConfig>,
     pub dashboard: Option<DashboardConfig>,
 
     /// Sandbox settings (only used when mode = sandbox)
@@ -508,6 +514,9 @@ impl TradingConfig {
                 }
             }
         }
+        if let Some(llm) = &self.llm {
+            llm.validate_gateway(&mut errors);
+        }
         if errors.is_empty() {
             Ok(())
         } else {
@@ -834,6 +843,72 @@ mod tests {
             .map(|ai| ai.min_confidence)
             .expect("ai_config parses");
         assert_eq!(min_confidence, 0.5);
+    }
+
+    #[test]
+    fn llm_gateway_roles_must_name_declared_providers_and_cloud_needs_consent() {
+        let mk = |llm_json: &str| -> TradingConfig {
+            serde_json::from_str(&format!(
+                r#"{{
+                    "type": "trading_config", "credential": {{ "token": "t" }},
+                    "mode": "sandbox", "accounts": [],
+                    "llm": {llm_json}
+                }}"#
+            ))
+            .unwrap()
+        };
+
+        // A cloud endpoint without allow_cloud is a config error, and a role
+        // chain naming an undeclared provider is one too.
+        let cfg = mk(r#"{
+                "enabled": true,
+                "providers": {
+                    "zai": { "kind": "openai_compatible",
+                             "base_url": "https://api.z.ai/api/paas/v4",
+                             "model": "glm-5.4", "api_key_env": "ZAI_API_KEY" }
+                },
+                "roles": { "decision": { "use": ["zai", "llamacpp"] } }
+            }"#);
+        let mut errors = Vec::new();
+        cfg.llm.as_ref().unwrap().validate_gateway(&mut errors);
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(errors[0].contains("llamacpp"), "{errors:?}");
+        assert!(errors[1].contains("allow_cloud"), "{errors:?}");
+
+        // Local endpoints need no consent; a role naming a declared provider
+        // passes.
+        let cfg = mk(r#"{
+                "enabled": true,
+                "providers": {
+                    "llamacpp": { "kind": "openai_compatible",
+                                  "base_url": "http://127.0.0.1:9931/v1",
+                                  "model": "fin-expert" }
+                },
+                "roles": { "decision": { "use": ["llamacpp"] } }
+            }"#);
+        let mut errors = Vec::new();
+        cfg.llm.as_ref().unwrap().validate_gateway(&mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+
+        // The kill switch skips the wiring checks entirely.
+        let cfg = mk(r#"{ "enabled": false, "providers": {} }"#);
+        let mut errors = Vec::new();
+        cfg.llm.as_ref().unwrap().validate_gateway(&mut errors);
+        assert!(errors.is_empty());
+
+        // Roles without chains default to every declared provider.
+        let cfg = mk(r#"{
+                "enabled": true,
+                "providers": {
+                    "a": { "kind": "ollama", "model": "m" },
+                    "b": { "kind": "ollama", "model": "m" }
+                }
+            }"#);
+        let llm = cfg.llm.as_ref().unwrap();
+        assert_eq!(
+            llm.resolve_role(LlmRole::Sentiment),
+            vec!["a".to_string(), "b".to_string()]
+        );
     }
 
     #[test]
