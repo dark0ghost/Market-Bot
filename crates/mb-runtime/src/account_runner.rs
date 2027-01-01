@@ -9,7 +9,6 @@ use tokio::task::JoinHandle;
 
 use t_invest_sdk::api::HistoricCandle;
 
-use llm_pipeline::OllamaProvider;
 use mb_analysis::{
     FundamentalDataService, NewsAnalyzer, NewsSentimentAnalyzer, RegimeDetector, TechnicalAnalyzer,
 };
@@ -44,7 +43,7 @@ pub struct AiServices<'a> {
     /// FinBERT sentiment, present only when some account opted in.
     pub finbert_sentiment: Option<&'a Arc<dyn NewsSentimentAnalyzer>>,
     pub fundamental_data: &'a FundamentalDataService,
-    pub ollama: &'a OllamaProvider,
+    pub ollama: &'a Arc<dyn llm_pipeline::ChatProvider>,
     pub model_name: &'a str,
     /// Perplexica research, absent when use_perplexica is off
     pub research: Option<&'a Arc<ResearchAgent>>,
@@ -1265,6 +1264,7 @@ mod tests {
         use anyhow::Result;
         use async_trait::async_trait;
         use llm_pipeline::OllamaProvider;
+
         use mb_analysis::NewsItem;
         use mb_analysis::news_llm::BatchSentimentResult;
         use mb_analysis::{
@@ -1274,7 +1274,7 @@ mod tests {
         use mb_broker::mock::MockBroker;
         use mb_config::AccountConfig;
         use mb_core::{Broker, OrderAction, StopOrderKind, StopOrderRequest};
-        use mb_decision::agent::{OllamaQuery, TradingAgent};
+        use mb_decision::agent::TradingAgent;
         use mb_execution::position_tracker::TrackedPosition;
         use mb_execution::{JsonStateFile, PositionTracker};
         use std::sync::Arc;
@@ -1356,7 +1356,7 @@ mod tests {
             news: NewsAnalyzer,
             sentiment: PanickingSentiment,
             fundamental: FundamentalDataService,
-            ollama: OllamaProvider,
+            ollama: Arc<dyn llm_pipeline::ChatProvider>,
             clock: Arc<dyn mb_core::Clock>,
         }
 
@@ -1367,11 +1367,11 @@ mod tests {
                     news: NewsAnalyzer::new(Vec::new()),
                     sentiment: PanickingSentiment,
                     fundamental: FundamentalDataService::new(),
-                    ollama: OllamaProvider::new(
+                    ollama: Arc::new(OllamaProvider::new(
                         "test".to_string(),
                         "http://127.0.0.1".to_string(),
                         1,
-                    ),
+                    )),
                     clock: super::system_clock(),
                 }
             }
@@ -1448,11 +1448,11 @@ mod tests {
             };
             let agent = Arc::new(
                 TradingAgent::new(
-                    Box::new(OllamaQuery::new(OllamaProvider::new(
+                    Arc::new(OllamaProvider::new(
                         "test".to_string(),
                         "http://127.0.0.1".to_string(),
                         1,
-                    ))),
+                    )),
                     "test".to_string(),
                     None,
                 )
@@ -1635,13 +1635,14 @@ mod tests {
     /// must get through its tick without touching news, fundamentals or research.
     mod ai_inputs {
         use llm_pipeline::OllamaProvider;
+
         use mb_analysis::NewsItem;
         use mb_analysis::news_llm::BatchSentimentResult;
         use mb_analysis::{FundamentalDataService, NewsAnalyzer, NewsSentimentAnalyzer};
         use mb_api::feed::{AnalysisFeed, AnalysisSnapshot};
         use mb_broker::mock::MockBroker;
         use mb_config::{AccountConfig, StrategyType};
-        use mb_decision::agent::{OllamaQuery, TradingAgent};
+        use mb_decision::agent::TradingAgent;
         use mb_execution::PositionTracker;
         use mb_research::{MemorySignalStore, SignalSnapshot, SignalStore};
         use std::sync::Arc;
@@ -1726,11 +1727,11 @@ mod tests {
         ) -> Vec<AnalysisSnapshot> {
             let agent = Arc::new(
                 TradingAgent::new(
-                    Box::new(OllamaQuery::new(OllamaProvider::new(
+                    Arc::new(OllamaProvider::new(
                         "test".to_string(),
                         "http://127.0.0.1".to_string(),
                         1,
-                    ))),
+                    )),
                     "test".to_string(),
                     None,
                 )
@@ -1757,7 +1758,11 @@ mod tests {
             let news_analyzer = Arc::new(NewsAnalyzer::new(Vec::new()));
             let sentiment = PanickingSentiment;
             let fundamental_data = Arc::new(FundamentalDataService::new());
-            let ollama = OllamaProvider::new("test".to_string(), "http://127.0.0.1".to_string(), 1);
+            let ollama: Arc<dyn llm_pipeline::ChatProvider> = Arc::new(OllamaProvider::new(
+                "test".to_string(),
+                "http://127.0.0.1".to_string(),
+                1,
+            ));
             let svc = AiServices {
                 technical_analyzer: &technical_analyzer,
                 news_analyzer: news_analyzer.as_ref(),
@@ -1918,11 +1923,11 @@ mod tests {
             // The journaled payload replays to the same decision on the
             // recorded snapshot (no feeds, no broker).
             let agent = TradingAgent::new(
-                Box::new(OllamaQuery::new(OllamaProvider::new(
+                Arc::new(OllamaProvider::new(
                     "test".to_string(),
                     "http://127.0.0.1".to_string(),
                     1,
-                ))),
+                )),
                 "test".to_string(),
                 None,
             )
@@ -1983,15 +1988,13 @@ mod tests {
 
         async fn tick_with_llm(
             account: &AccountConfig,
-            ollama: OllamaProvider,
+            ollama: Arc<dyn llm_pipeline::ChatProvider>,
         ) -> Vec<AnalysisSnapshot> {
             let agent = Arc::new(
-                TradingAgent::new(
-                    Box::new(OllamaQuery::new(ollama.clone())),
-                    "test".to_string(),
-                    None,
-                )
-                .expect("agent without a memory file"),
+                TradingAgent::new(ollama.clone(), "test".to_string(), None)
+                    .expect("agent without a memory file")
+                    // The budget rides the request (plan 09, stage E).
+                    .with_call_timeout(Duration::from_millis(150)),
             );
             let strategy =
                 rule_strategy_kind(account).map(|_| create_strategy(account, agent.clone()));
@@ -2061,12 +2064,13 @@ mod tests {
             });
             acc.instruments[0].analysis_config.check_news = false;
             let port = hung_server().await;
-            let ollama = OllamaProvider::with_timeout(
-                "test".to_string(),
-                "http://127.0.0.1".to_string(),
-                port,
-                Duration::from_millis(150),
-            );
+            let ollama: Arc<dyn llm_pipeline::ChatProvider> =
+                Arc::new(OllamaProvider::with_timeout(
+                    "test".to_string(),
+                    "http://127.0.0.1".to_string(),
+                    port,
+                    Duration::from_millis(150),
+                ));
             let started = std::time::Instant::now();
             let snapshots =
                 tokio::time::timeout(Duration::from_secs(2), tick_with_llm(&acc, ollama))

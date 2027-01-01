@@ -1,8 +1,5 @@
 use crate::agent::{DecisionMemory, DecisionRecord};
 use anyhow::Result;
-use async_trait::async_trait;
-use llm_pipeline::LlmProvider;
-use llm_pipeline::OllamaProvider;
 use mb_analysis::{
     CompanyRating, FundamentalAnalysis, MarketRegime, NewsSentiment, Recommendation, Sentiment,
     TechnicalAnalysis, Trend,
@@ -12,32 +9,6 @@ use mb_core::{Candle, OrderType};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
-
-/// Trait abstracting the LLM query interface.
-/// Returns the raw text response from an LLM given a prompt.
-#[async_trait]
-pub trait LlmQuery: Send + Sync {
-    async fn query(&self, prompt: String) -> Result<String>;
-}
-
-/// Wraps the real OllamaProvider into LlmQuery.
-pub struct OllamaQuery {
-    inner: OllamaProvider,
-}
-
-impl OllamaQuery {
-    pub fn new(provider: OllamaProvider) -> Self {
-        Self { inner: provider }
-    }
-}
-
-#[async_trait]
-impl LlmQuery for OllamaQuery {
-    async fn query(&self, prompt: String) -> Result<String> {
-        let resp = self.inner.send_message(prompt).await?;
-        Ok(resp.message.content)
-    }
-}
 
 /// Trading agent decision
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -185,15 +156,18 @@ impl DecisionSnapshot {
 
 /// LLM-based trading agent
 pub struct TradingAgent {
-    llm_query: Box<dyn LlmQuery>,
+    provider: Arc<dyn llm_pipeline::ChatProvider>,
     model_name: String,
+    /// Wall-clock budget for one decision call (plan 09, stage E: the
+    /// timeout rides the request, not the transport).
+    call_timeout: std::time::Duration,
     /// Dual persistence: RAM + flash (JSON file)
     pub memory: Arc<RwLock<DecisionMemory>>,
 }
 
 impl TradingAgent {
     pub fn new(
-        llm_query: Box<dyn LlmQuery>,
+        provider: Arc<dyn llm_pipeline::ChatProvider>,
         model_name: String,
         memory_path: Option<PathBuf>,
     ) -> Result<Self> {
@@ -202,10 +176,30 @@ impl TradingAgent {
             None => DecisionMemory::new(1000),
         };
         Ok(TradingAgent {
-            llm_query,
+            provider,
             model_name,
+            call_timeout: llm_pipeline::DEFAULT_CALL_TIMEOUT,
             memory: Arc::new(RwLock::new(memory)),
         })
+    }
+
+    /// Set the per-request wall-clock budget from the config (plan 09).
+    pub fn with_call_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.call_timeout = timeout;
+        self
+    }
+
+    /// One LLM call: the thinking-model blocks are stripped before the JSON
+    /// parser sees anything (plan 09, stage E).
+    async fn query_llm(&self, prompt: String) -> Result<String> {
+        let response = self
+            .provider
+            .chat(llm_pipeline::ChatRequest::user_prompt(
+                prompt,
+                self.call_timeout,
+            ))
+            .await?;
+        Ok(llm_pipeline::strip_think_blocks(&response.content))
     }
 
     /// Model backing this agent, used as the provider label in decision memory.
@@ -216,7 +210,7 @@ impl TradingAgent {
     /// Make trading decision
     pub async fn make_decision(&self, context: DecisionContext) -> Result<TradingDecision> {
         let prompt = self.build_decision_prompt(&context);
-        let llm_response = self.llm_query.query(prompt).await?;
+        let llm_response = self.query_llm(prompt).await?;
         let decision = self.parse_llm_response(&llm_response, &context)?;
         Ok(decision)
     }
@@ -938,7 +932,7 @@ mod tests {
     use super::*;
     use async_trait::async_trait;
 
-    /// Mock LLM provider that returns a predefined JSON response.
+    /// Mock chat provider that returns a predefined JSON response.
     pub struct MockLlmQuery {
         response: String,
     }
@@ -952,15 +946,28 @@ mod tests {
     }
 
     #[async_trait]
-    impl LlmQuery for MockLlmQuery {
-        async fn query(&self, _prompt: String) -> Result<String> {
-            Ok(self.response.clone())
+    impl llm_pipeline::ChatProvider for MockLlmQuery {
+        async fn chat(
+            &self,
+            _req: llm_pipeline::ChatRequest,
+        ) -> Result<llm_pipeline::ChatResponse, llm_pipeline::LlmError> {
+            Ok(llm_pipeline::ChatResponse {
+                content: self.response.clone(),
+                reasoning: None,
+                usage: None,
+                latency: std::time::Duration::ZERO,
+                model: "mock".to_string(),
+            })
+        }
+
+        fn name(&self) -> &str {
+            "mock"
         }
     }
 
     fn make_mock_agent(response: &str) -> TradingAgent {
         TradingAgent::new(
-            Box::new(MockLlmQuery::new(response)),
+            std::sync::Arc::new(MockLlmQuery::new(response)),
             "test".to_string(),
             None,
         )

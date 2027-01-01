@@ -96,11 +96,14 @@ pub async fn replay(cfg: &mb_config::TradingConfig, csv: &str) -> anyhow::Result
         .find(|i| i.enabled)
         .ok_or_else(|| anyhow::anyhow!("account has no enabled instrument"))?;
 
-    let agent = Arc::new(TradingAgent::new(
-        Box::new(mb_decision::agent::OllamaQuery::new(Default::default())),
-        "replay".to_string(),
-        None,
-    )?);
+    let agent = Arc::new(
+        TradingAgent::new(
+            Arc::new(llm_pipeline::OllamaProvider::default()),
+            "replay".to_string(),
+            None,
+        )
+        .expect("replay agent builds"),
+    );
     let strategy = create_strategy(account, agent);
     let bars = load_csv(std::path::Path::new(csv), &instrument.ticker)?;
     let env_bps = |k: &str| std::env::var(k).ok().and_then(|v| v.parse().ok());

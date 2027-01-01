@@ -14,7 +14,7 @@ use mb_analysis::{
     NewsSentimentAnalyzer, RegimeDetector, TechnicalAnalyzer,
 };
 use mb_config::{StrategyType, TradingConfig};
-use mb_decision::agent::{OllamaQuery, ResearchAgent, TradingAgent};
+use mb_decision::agent::{ResearchAgent, TradingAgent};
 use mb_ml::nlp::FinBertInference;
 
 use mb_runtime as runtime;
@@ -179,22 +179,20 @@ fn export_decisions(config: &TradingConfig, out: &str) -> Result<()> {
 }
 
 /// `--regression <dataset.jsonl>`: replay the current agent over exported
-/// decisions and report agreement/outcome. Uses Ollama, no brokers.
+/// decisions and report agreement/outcome. Uses the decision LLM, no brokers.
 async fn run_regression(
     dataset: &str,
     json_out: Option<&str>,
     model_name: &str,
-    ollama: OllamaProvider,
+    provider: Arc<dyn llm_pipeline::ChatProvider>,
+    call_timeout: std::time::Duration,
 ) -> Result<()> {
     use mb_decision::dataset::{ReplayConfig, read_jsonl, replay};
 
     let records = read_jsonl(std::path::Path::new(dataset))?;
     log::info!("regression: {} records from {dataset}", records.len());
-    let agent = TradingAgent::new(
-        Box::new(OllamaQuery::new(ollama)),
-        model_name.to_string(),
-        None,
-    )?;
+    let agent =
+        TradingAgent::new(provider, model_name.to_string(), None)?.with_call_timeout(call_timeout);
     let report = replay(&agent, &records, &ReplayConfig::default()).await;
     print!("{}", report.to_text());
     if let Some(path) = json_out {
@@ -317,18 +315,20 @@ async fn main() -> Result<()> {
     }
 
     // ── 2. LLM ────────────────────────────────────────────────────────
+    // The legacy `llm_config {model, host, port}` is the Ollama provider for
+    // every role (plan 09, stage E: the `[llm]` section adds more).
     let llm_config = config.llm_config.as_ref();
-    let ollama = if let Some(c) = llm_config {
-        // Bounded: a hung Ollama must not stall the tick forever.
-        OllamaProvider::with_timeout(
+    let llm_call_timeout =
+        std::time::Duration::from_secs(llm_config.map(|c| c.timeout_secs).unwrap_or(120).max(1));
+    let ollama: Arc<dyn llm_pipeline::ChatProvider> = Arc::new(match llm_config {
+        Some(c) => OllamaProvider::with_timeout(
             c.model.clone(),
             c.host.clone(),
             c.port,
             std::time::Duration::from_secs(c.timeout_secs),
-        )
-    } else {
-        OllamaProvider::default()
-    };
+        ),
+        None => OllamaProvider::default(),
+    });
     let model_name = llm_config
         .map(|c| c.model.clone())
         .unwrap_or_else(|| "fin-expert".to_string());
@@ -337,7 +337,14 @@ async fn main() -> Result<()> {
     // Plan 08 regression run: replay exported decisions through this agent.
     if let Some(dataset) = config::flag_value(env::args(), "--regression") {
         let json_out = config::flag_value(env::args(), "--regression-json");
-        return run_regression(&dataset, json_out.as_deref(), &model_name, ollama.clone()).await;
+        return run_regression(
+            &dataset,
+            json_out.as_deref(),
+            &model_name,
+            ollama.clone(),
+            llm_call_timeout,
+        )
+        .await;
     }
 
     // ── 3. Analysis services ──────────────────────────────────────────
@@ -363,8 +370,9 @@ async fn main() -> Result<()> {
     let use_finbert = any_ai_flag(|c| c.use_finbert);
     let use_perplexica = any_ai_flag(|c| c.use_perplexica);
     // Fallback sentiment (Ollama LLM); FinBERT is built only when requested.
-    let llm_sentiment: Arc<dyn NewsSentimentAnalyzer> =
-        Arc::new(NewsLlmService::new(ollama.clone()));
+    let llm_sentiment: Arc<dyn NewsSentimentAnalyzer> = Arc::new(
+        NewsLlmService::new(ollama.clone(), model_name.clone()).with_call_timeout(llm_call_timeout),
+    );
     // The ONNX session is kept alongside the trait object: the supervisor
     // ensemble's FinBertPredictor needs it directly, not behind the
     // NewsSentimentAnalyzer trait.
@@ -713,12 +721,8 @@ async fn main() -> Result<()> {
             .and_then(|a| a.memory_path.clone())
             .map(std::path::PathBuf::from);
         let aid = account.account_id.as_deref().unwrap_or("");
-        let agent = match TradingAgent::new(
-            Box::new(OllamaQuery::new(ollama.clone())),
-            model_name.clone(),
-            memory_path,
-        ) {
-            Ok(a) => Arc::new(a),
+        let agent = match TradingAgent::new(ollama.clone(), model_name.clone(), memory_path) {
+            Ok(a) => Arc::new(a.with_call_timeout(llm_call_timeout)),
             Err(e) => {
                 log::error!("Failed to init TradingAgent for {}: {} - skipping", aid, e);
                 agents.push(None);

@@ -450,8 +450,12 @@ mod tests {
                 &[],
             )),
         };
-        let agent =
-            TradingAgent::new(Box::new(FixedLlm("{}".into())), "test".into(), None).unwrap();
+        let agent = TradingAgent::new(
+            std::sync::Arc::new(FixedLlm("{}".into())),
+            "test".into(),
+            None,
+        )
+        .unwrap();
         let first = agent.make_rule_based_decision(ctx.clone()).await.unwrap();
         let snapshot = DecisionSnapshot::from_context(&ctx);
         // Round-trip through JSON exactly like the journal payload does.
@@ -491,9 +495,23 @@ mod tests {
     struct FixedLlm(String);
 
     #[async_trait::async_trait]
-    impl crate::agent::LlmQuery for FixedLlm {
-        async fn query(&self, _prompt: String) -> Result<String> {
-            Ok(self.0.clone())
+    #[async_trait::async_trait]
+    impl llm_pipeline::ChatProvider for FixedLlm {
+        async fn chat(
+            &self,
+            _req: llm_pipeline::ChatRequest,
+        ) -> Result<llm_pipeline::ChatResponse, llm_pipeline::LlmError> {
+            Ok(llm_pipeline::ChatResponse {
+                content: self.0.clone(),
+                reasoning: None,
+                usage: None,
+                latency: std::time::Duration::ZERO,
+                model: "fixed".to_string(),
+            })
+        }
+
+        fn name(&self) -> &str {
+            "fixed"
         }
     }
 }

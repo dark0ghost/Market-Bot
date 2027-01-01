@@ -81,7 +81,7 @@ impl AnalystAgent {
     /// a missing `models/finbert/model.onnx` used to make the supervisor unusable
     /// rather than merely less informed.
     pub fn new(
-        llm_provider: llm_pipeline::OllamaProvider,
+        llm_provider: std::sync::Arc<dyn llm_pipeline::ChatProvider>,
         model_name: &str,
         finbert: impl Into<Option<Arc<FinBertInference>>>,
         memory: Arc<std::sync::RwLock<DecisionMemory>>,
@@ -513,7 +513,7 @@ impl SupervisorAgent {
     /// rather than failing every tick. `memory` is the shared decision history
     /// (few-shot prompts, win-rate risk checks, calibration outcomes).
     pub fn new(
-        llm_provider: llm_pipeline::OllamaProvider,
+        llm_provider: std::sync::Arc<dyn llm_pipeline::ChatProvider>,
         model_name: &str,
         finbert: impl Into<Option<Arc<FinBertInference>>>,
         max_position_pct: f64,
@@ -834,8 +834,12 @@ mod tests {
     // ─── supervisor ensemble ─────────────────────────────────────────
 
     /// Port 1 is never open, so the LLM provider fails immediately.
-    fn dead_llm() -> llm_pipeline::OllamaProvider {
-        llm_pipeline::OllamaProvider::new("test".to_string(), "http://127.0.0.1".to_string(), 1)
+    fn dead_llm() -> std::sync::Arc<dyn llm_pipeline::ChatProvider> {
+        std::sync::Arc::new(llm_pipeline::OllamaProvider::new(
+            "test".to_string(),
+            "http://127.0.0.1".to_string(),
+            1,
+        ))
     }
 
     fn ctx_with_data() -> DecisionContext {

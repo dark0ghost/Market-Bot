@@ -379,11 +379,11 @@ mod tests {
     /// a provider that is broken (no model, dead endpoint).
     fn always_failing_llm() -> PredictionProviderKind {
         PredictionProviderKind::Llm(llm::LlmPredictor::new(
-            llm_pipeline::OllamaProvider::new(
+            std::sync::Arc::new(llm_pipeline::OllamaProvider::new(
                 "test".to_string(),
                 "http://127.0.0.1".to_string(),
                 1,
-            ),
+            )),
             "test",
         ))
     }

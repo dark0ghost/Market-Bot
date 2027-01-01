@@ -108,7 +108,7 @@ mod tests {
         TechnicalAnalysis, Trend, ValuationMetrics,
     };
     use mb_config::RiskManagementConfig;
-    use mb_decision::agent::{Action, CurrentPosition, DecisionContext, OllamaQuery, TimeHorizon};
+    use mb_decision::agent::{Action, CurrentPosition, DecisionContext, TimeHorizon};
 
     // ─── AiStrategy config tests ─────────────────────────────────────
 
@@ -116,7 +116,7 @@ mod tests {
     fn test_ai_strategy_name_and_kind() {
         let agent = Arc::new(
             TradingAgent::new(
-                Box::new(OllamaQuery::new(llm_pipeline::OllamaProvider::default())),
+                std::sync::Arc::new(llm_pipeline::OllamaProvider::default()),
                 "test".to_string(),
                 None,
             )
@@ -139,7 +139,7 @@ mod tests {
     fn test_ai_strategy_validate() {
         let agent = Arc::new(
             TradingAgent::new(
-                Box::new(OllamaQuery::new(llm_pipeline::OllamaProvider::default())),
+                std::sync::Arc::new(llm_pipeline::OllamaProvider::default()),
                 "test".to_string(),
                 None,
             )
@@ -161,7 +161,7 @@ mod tests {
     fn test_ai_strategy_validate_invalid() {
         let agent = Arc::new(
             TradingAgent::new(
-                Box::new(OllamaQuery::new(llm_pipeline::OllamaProvider::default())),
+                std::sync::Arc::new(llm_pipeline::OllamaProvider::default()),
                 "test".to_string(),
                 None,
             )
@@ -183,7 +183,7 @@ mod tests {
     fn test_ai_strategy_config_access() {
         let agent = Arc::new(
             TradingAgent::new(
-                Box::new(OllamaQuery::new(llm_pipeline::OllamaProvider::default())),
+                std::sync::Arc::new(llm_pipeline::OllamaProvider::default()),
                 "test".to_string(),
                 None,
             )
@@ -207,7 +207,7 @@ mod tests {
 
     fn make_agent() -> TradingAgent {
         TradingAgent::new(
-            Box::new(OllamaQuery::new(llm_pipeline::OllamaProvider::default())),
+            std::sync::Arc::new(llm_pipeline::OllamaProvider::default()),
             "test".to_string(),
             None,
         )

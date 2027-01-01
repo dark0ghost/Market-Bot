@@ -331,7 +331,7 @@ mod end_to_end {
     use mb_analysis::MarketRegime;
     use mb_config::RiskManagementConfig;
     use mb_core::{OrderAction, OrderStatus};
-    use mb_decision::agent::{Action, DecisionContext, LlmQuery, TradingAgent};
+    use mb_decision::agent::{Action, DecisionContext, TradingAgent};
     use mb_execution::ExecutionProvider;
     use mb_execution::{PreTradeCheck, PreTradeInput, TradingExecutor, evaluate_pre_trade};
     use std::sync::Arc;
@@ -340,9 +340,22 @@ mod end_to_end {
     struct StubLlm(String);
 
     #[async_trait]
-    impl LlmQuery for StubLlm {
-        async fn query(&self, _prompt: String) -> anyhow::Result<String> {
-            Ok(self.0.clone())
+    impl llm_pipeline::ChatProvider for StubLlm {
+        async fn chat(
+            &self,
+            _req: llm_pipeline::ChatRequest,
+        ) -> Result<llm_pipeline::ChatResponse, llm_pipeline::LlmError> {
+            Ok(llm_pipeline::ChatResponse {
+                content: self.0.clone(),
+                reasoning: None,
+                usage: None,
+                latency: std::time::Duration::ZERO,
+                model: "stub".to_string(),
+            })
+        }
+
+        fn name(&self) -> &str {
+            "stub"
         }
     }
 
@@ -445,7 +458,7 @@ mod end_to_end {
     async fn agent_decision_passes_risk_gate_and_reaches_the_broker() {
         let llm_response = r#"{"action":"BUY","confidence":0.9,"entry_price":250.0,"position_size_pct":0.1,"stop_loss":240.0,"take_profit":260.0,"rationale":"strong setup","risks":[],"time_horizon":"SHORT"}"#;
         let agent = TradingAgent::new(
-            Box::new(StubLlm(llm_response.to_string())),
+            std::sync::Arc::new(StubLlm(llm_response.to_string())),
             "test".to_string(),
             None,
         )
@@ -482,7 +495,7 @@ mod end_to_end {
     async fn risk_gate_rejection_blocks_the_order_before_execution() {
         let llm_response = r#"{"action":"BUY","confidence":0.9,"entry_price":250.0,"position_size_pct":0.99,"stop_loss":240.0,"take_profit":260.0,"rationale":"oversized","risks":[],"time_horizon":"SHORT"}"#;
         let agent = TradingAgent::new(
-            Box::new(StubLlm(llm_response.to_string())),
+            std::sync::Arc::new(StubLlm(llm_response.to_string())),
             "test".to_string(),
             None,
         )
@@ -507,7 +520,7 @@ mod end_to_end {
     async fn market_research_reaches_the_prompt_and_execution_still_completes() {
         let llm_response = r#"{"action":"HOLD","confidence":0.5,"rationale":"waiting","risks":[],"time_horizon":"MEDIUM"}"#;
         let agent = TradingAgent::new(
-            Box::new(StubLlm(llm_response.to_string())),
+            std::sync::Arc::new(StubLlm(llm_response.to_string())),
             "test".to_string(),
             None,
         )
@@ -598,14 +611,13 @@ mod end_to_end {
 mod ai_account_e2e {
     use async_trait::async_trait;
     use chrono::TimeZone as _;
-    use llm_pipeline::OllamaProvider;
     use mb_analysis::{
         FundamentalDataService, NewsAnalyzer, NewsSentimentAnalyzer, TechnicalAnalyzer,
         news_llm::BatchSentimentResult,
     };
     use mb_broker::mock::MockBroker;
     use mb_core::{Candle, FixedClock, OrderAction, OrderStatus};
-    use mb_decision::agent::{OllamaQuery, TradingAgent};
+    use mb_decision::agent::TradingAgent;
     use mb_execution::PositionTracker;
     use mb_runtime::account_runner::{AccountRuntime, AiServices, run_ai_account};
     use mb_runtime::broker_setup::AccountBroker;
@@ -695,11 +707,11 @@ mod ai_account_e2e {
         };
         let agent = Arc::new(
             TradingAgent::new(
-                Box::new(OllamaQuery::new(OllamaProvider::new(
+                Arc::new(llm_pipeline::OllamaProvider::new(
                     "test".to_string(),
                     "http://127.0.0.1".to_string(),
                     1,
-                ))),
+                )),
                 "test".to_string(),
                 None,
             )
@@ -716,7 +728,11 @@ mod ai_account_e2e {
             news_analyzer: news.as_ref(),
             news_sentiment: sentiment.as_ref(),
             fundamental_data: &FundamentalDataService::new(),
-            ollama: &OllamaProvider::new("test".to_string(), "http://127.0.0.1".to_string(), 1),
+            ollama: &(Arc::new(llm_pipeline::OllamaProvider::new(
+                "test".to_string(),
+                "http://127.0.0.1".to_string(),
+                1,
+            )) as Arc<dyn llm_pipeline::ChatProvider>),
             model_name: "test",
             research: None,
             graph_researcher: None,
