@@ -27,6 +27,39 @@ use runtime::broker_setup::{AccountBroker, init_broker};
 use runtime::strategy_setup::create_strategy;
 use runtime::timed_broker::TimedBroker;
 
+/// Runs a long-lived server task under supervision (plan 09, stage D): a
+/// failure is an ERROR and the server restarts after a backoff that doubles
+/// to 30 s; a run that outlived its backoff earns a fresh 1 s attempt. A
+/// clean end is permanent — these servers only end when the process stops.
+async fn supervise<S, Fut>(name: &'static str, mut start: S)
+where
+    S: FnMut() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<()>>,
+{
+    use std::time::{Duration, Instant};
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        let began = Instant::now();
+        match start().await {
+            Ok(()) => {
+                log::info!("{name}: shut down cleanly");
+                return;
+            }
+            Err(e) => {
+                if began.elapsed() > backoff {
+                    backoff = Duration::from_secs(1);
+                }
+                log::error!(
+                    "{name} failed after {:?}: {e:#} - restarting in {backoff:?}",
+                    began
+                );
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(30));
+            }
+        }
+    }
+}
+
 /// Research report storage per plan 08 stage 0: `[perplexica].research_dir`
 /// wins, otherwise the directory of the first account's `memory_path`.
 fn build_research_store(
@@ -713,11 +746,11 @@ async fn main() -> Result<()> {
         });
         let port = dash.port;
         let host = dash.host.clone();
-        tokio::spawn(async move {
-            if let Err(e) = api::start_dashboard(state, &host, port).await {
-                log::error!("Dashboard error: {}", e);
-            }
-        });
+        tokio::spawn(supervise("Dashboard", move || {
+            let state = state.clone();
+            let host = host.clone();
+            async move { api::start_dashboard(state, &host, port).await }
+        }));
         log::info!("Dashboard on port {}", port);
     }
 
@@ -726,11 +759,10 @@ async fn main() -> Result<()> {
         && let Some(port) = dash.health_port
     {
         let host = dash.host.clone();
-        tokio::spawn(async move {
-            if let Err(e) = api::start_health_server(&host, port).await {
-                log::error!("Health server error: {}", e);
-            }
-        });
+        tokio::spawn(supervise("Health server", move || {
+            let host = host.clone();
+            async move { api::start_health_server(&host, port).await }
+        }));
     }
 
     // ── 8. Per-account execution ──────────────────────────────────────
@@ -1024,4 +1056,92 @@ async fn main() -> Result<()> {
     );
     log::info!("Shutdown.");
     Ok(())
+}
+
+#[cfg(test)]
+mod supervision_tests {
+    use super::supervise;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Give the supervised task room to run to its next await point: the
+    /// paused clock fires the backoff sleeps at once, the polls happen on
+    /// yields.
+    async fn let_supervisor_work() {
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// A server that dies is restarted with a backoff; the budgeted advance
+    /// covers two failures, the third start is a healthy hang (plan 09, D).
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_server_restarts_with_backoff() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counter = attempts.clone();
+        let task = supervise("test-server", move || {
+            let n = counter.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if n < 2 {
+                    anyhow::bail!("boom {n}");
+                }
+                // A healthy server: runs until the process ends.
+                std::future::pending::<()>().await;
+                anyhow::Ok(())
+            }
+        });
+        tokio::select! {
+            _ = task => panic!("supervise must not return while the server hangs"),
+            _ = async {
+                for _ in 0..15 {
+                    tokio::time::advance(std::time::Duration::from_secs(600)).await;
+                    let_supervisor_work().await;
+                }
+            } => {}
+        }
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            3,
+            "two failed starts were retried, the third hung"
+        );
+    }
+
+    /// A server that outlived its backoff earns a fresh 1 s attempt, not an
+    /// ever-growing delay (plan 09, stage D).
+    #[tokio::test(start_paused = true)]
+    async fn a_long_lived_server_restarts_at_full_speed() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counter = attempts.clone();
+        let task = supervise("flaky-server", move || {
+            let n = counter.fetch_add(1, Ordering::SeqCst);
+            async move {
+                match n {
+                    0 => anyhow::bail!("first death"),
+                    // Lived an hour — far beyond any backoff — then died.
+                    1 => {
+                        tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+                        anyhow::bail!("late death");
+                    }
+                    _ => {
+                        std::future::pending::<()>().await;
+                        anyhow::Ok(())
+                    }
+                }
+            }
+        });
+        tokio::select! {
+            _ = task => panic!("supervise must not return while the server hangs"),
+            _ = async {
+                for _ in 0..15 {
+                    tokio::time::advance(std::time::Duration::from_secs(600)).await;
+                    let_supervisor_work().await;
+                }
+            } => {}
+        }
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            3,
+            "the long-lived server was restarted too"
+        );
+    }
 }
